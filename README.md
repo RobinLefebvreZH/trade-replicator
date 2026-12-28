@@ -8,8 +8,8 @@ A self-hosted trade copier for MetaTrader 5. One **main** account is watched; ev
 - **Risk sizing**: the Hub sends a risk amount and the stop distance; the Executor converts that to lots with MT5's live tick values. A 0.10-lot trade on a 100k main account becomes whatever size risks 0.5% of the clone's own balance over the same stop.
 - **Inverse mode**: a clone can take the opposite side of every main trade, with SL and TP mirrored around the entry. Switchable per account while running; open positions keep the side they were opened with.
 - **Safety rails**: kill switch, per-account daily-loss circuit breaker, a news guard around high-impact events, retry with backoff, and reconciliation that flags drift between main and clones.
-- **Track record**: every close reports its realised profit, swap and commission, so the Hub keeps a real trade history — net P&L, win rate, profit factor, expectancy, average R, drawdown, by period, month and account — exportable as CSV or JSON, or printable as a one-page PDF to show someone.
-- **Dashboard**: a status bar that answers "is copying working right now?", the positions mirrored at this moment with any drift flagged, per-account cards and controls, an equity curve, and one activity timeline pairing each main event with what every account did about it — including copy latency. Failed commands stay pinned until dismissed, and an Executor in dry run is labelled everywhere.
+- **Track record**: every close reports its realised profit, swap and commission, so the Hub keeps a real trade history: net P&L, win rate, profit factor, expectancy, average R, drawdown, by period, month and account: exportable as CSV or JSON, or printable as a one-page PDF to show someone.
+- **Dashboard**: a status bar that answers "is copying working right now?", the positions mirrored at this moment with any drift flagged, per-account cards and controls, an equity curve, and one activity timeline pairing each main event with what every account did about it: including copy latency. Failed commands stay pinned until dismissed, and an Executor in dry run is labelled everywhere.
 
 ```
 trade-replicator/
@@ -50,7 +50,7 @@ trade-replicator/
 | Partial close | The same *proportion* of the clone's own position, not the same lots |
 | Full close | Closed; "already closed" counts as success |
 | Pending order placed, modified, cancelled or expired | Mirrored; an inverse clone's limit becomes a stop at the same level |
-| Position open at Watcher startup | Sent as a snapshot, used for reconciliation only — never copied as a new trade |
+| Position open at Watcher startup | Sent as a snapshot, used for reconciliation only: never copied as a new trade |
 
 ## Safety rails
 
@@ -67,7 +67,7 @@ trade-replicator/
 
 ## Quick start (Windows)
 
-Requirements: Python 3.10+, and MetaTrader 5 installed **twice** — one terminal per account. See [docs/windows-setup.md](docs/windows-setup.md).
+Requirements: Python 3.10+, and MetaTrader 5 installed **twice**: one terminal per account. See [docs/windows-setup.md](docs/windows-setup.md).
 
 ```bat
 git clone https://github.com/RobinLefebvreZH/trade-replicator.git
@@ -86,7 +86,7 @@ On macOS, `scripts/run-hub.command` does the same thing.
 1. In each terminal: **File → Open Data Folder**, copy `mql5\*.mq5` into `MQL5\Experts\`, open MetaEditor (F4) and compile both (F7).
 2. **Tools → Options → Expert Advisors**: tick *Allow WebRequest for listed URL* and add `http://127.0.0.1:5001`. Turn on **Algo Trading**.
 3. Main terminal: attach **WatcherEA**, set `InpMainLogin` to the main account's login.
-4. Clone terminal: attach **ExecutorEA**, set `InpAccountID` to the key in `accounts.yaml`, `InpExpectedLogin` to that account's login, and leave `InpDryRun = true` for the first run — it logs what it would do and places nothing.
+4. Clone terminal: attach **ExecutorEA**, set `InpAccountID` to the key in `accounts.yaml`, `InpExpectedLogin` to that account's login, and leave `InpDryRun = true` for the first run: it logs what it would do and places nothing.
 5. Place a small trade with a stop on the main account. The dashboard shows the signal, the command and the result.
 
 | EA | Input | Meaning |
@@ -111,7 +111,7 @@ plainly which accounts are only simulating.
 - [ ] Symbol names checked against the clone broker (`symbol_suffix`, `symbol_mappings`).
 - [ ] A restart test: kill the Hub mid-trade and confirm nothing is copied twice.
 - [ ] `risk_pct` and `daily_loss_limit_pct` set deliberately for each account.
-- [ ] At least one alert transport configured — silent failures are the dangerous kind.
+- [ ] At least one alert transport configured: silent failures are the dangerous kind.
 - [ ] If any account is funded by a prop firm, its rules on copy trading and news trading checked in writing.
 - [ ] Your broker's 2FA understood: a person must complete the login after any terminal restart.
 

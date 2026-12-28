@@ -770,7 +770,7 @@ def exhaust_retries(cmd_id: int, max_retries: int):
 
 
 def mark_clone_position_failed(account_id: str, main_ticket: str):
-    """An OPEN that never executed must not linger as an OPEN clone row —
+    """An OPEN that never executed must not linger as an OPEN clone row -
     the news guard and reconciler would keep acting on a phantom position."""
     with get_db() as conn:
         conn.execute(
@@ -1016,7 +1016,7 @@ def get_trades(account_id: Optional[str] = None, period: str = "all",
 
 def get_daily_net(account_id: Optional[str] = None,
                   days: int = 400) -> List[Dict[str, Any]]:
-    """Realised net per calendar day — the basis for the equity-style curve."""
+    """Realised net per calendar day: the basis for the equity-style curve."""
     where = ["closed_at >= date('now', ?)"]
     args: List[Any] = [f"-{int(days)} days"]
     if account_id:

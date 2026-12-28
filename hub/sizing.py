@@ -20,7 +20,7 @@ def get_sl_pips(
 ) -> Tuple[Optional[float], bool]:
     """
     Returns (sl_pips, fallback_used).
-    Returns (None, False) if neither SL nor fallback is configured — caller must skip.
+    Returns (None, False) if neither SL nor fallback is configured: caller must skip.
     """
     if entry_price and sl_price and sl_price != 0:
         instr = get_instrument(symbol)
@@ -31,7 +31,7 @@ def get_sl_pips(
         pips = round(abs(entry_price - sl_price) / pip_size, 2)
         return (pips, False)
 
-    # No SL — use configured fallback
+    # No SL: use configured fallback
     instr = get_instrument(symbol)
     fallback = instr.get("fallback_sl_pips")
     if fallback:
@@ -72,5 +72,5 @@ def _clamp_lots(lots: float, account: AccountConfig) -> float:
     lots = (lots // step) * step   # floor to step
     lots = round(lots, 2)
     if lots < account.min_lot:
-        return 0.0   # below minimum — caller should flag
+        return 0.0   # below minimum: caller should flag
     return min(lots, account.max_lot)

@@ -12,7 +12,7 @@
 #   Formula reference:
 #     USD-quote pairs (EURUSD, GBPUSD, AUDUSD, NZDUSD): ~$10/lot
 #     USD-base pairs (USDJPY, USDCAD, USDCHF): ~$10 / current quote rate
-#     Cross pairs (EURJPY, GBPCAD, etc.): more complex — use approximate value
+#     Cross pairs (EURJPY, GBPCAD, etc.): more complex: use approximate value
 #
 # fallback_sl_pips:
 #   SL distance used when the main trade has no stop-loss set.

@@ -112,7 +112,7 @@ def _build_payload(
         )
         if close_volume is None:
             log.warning(
-                "[%s] Cannot compute proportional close for %s — skipping",
+                "[%s] Cannot compute proportional close for %s: skipping",
                 account.id, main_ticket,
             )
             return ("PARTIAL_CLOSE", None, False)
@@ -164,10 +164,10 @@ def _build_payload(
         order_type = signal.order_type
         if account.inverse:
             # A BUY LIMIT below price flipped to SELL must become a SELL STOP
-            # at the same level — a SELL LIMIT below price is rejected.
+            # at the same level: a SELL LIMIT below price is rejected.
             order_type = {"LIMIT": "STOP", "STOP": "LIMIT"}.get(order_type, order_type)
             if order_type == "STOP_LIMIT":
-                log.warning("[%s] Inverse STOP_LIMIT not supported — skipped", account.id)
+                log.warning("[%s] Inverse STOP_LIMIT not supported: skipped", account.id)
                 return ("PENDING_PLACE", None, False)
         return ("PENDING_PLACE", {
             "sl_distance":  _sl_distance(signal.symbol, sl_pips),
@@ -190,7 +190,7 @@ def _build_payload(
         sl, tp = signal.sl, signal.tp
         placed = database.find_command_payload(account.id, "PENDING_PLACE", signal.ticket_id)
         if placed is None:
-            log.info("[%s] PENDING_MODIFY for %s: order was never copied — skipped",
+            log.info("[%s] PENDING_MODIFY for %s: order was never copied: skipped",
                      account.id, signal.ticket_id)
             return ("PENDING_MODIFY", None, False)
         if _was_inverted(account, signal.direction, placed.get("direction")):
@@ -222,7 +222,7 @@ def _clone_ticket(account_id: str, main_ticket: str) -> str:
 
     The Executor finds its positions by this first. Searching by the order
     comment is the fallback, and only works on brokers that keep comments
-    intact — plenty of live brokers rewrite or strip them.
+    intact: plenty of live brokers rewrite or strip them.
     """
     pos = get_clone_position(account_id, str(main_ticket))
     return str(pos.get("clone_ticket") or "") if pos else ""
@@ -271,7 +271,7 @@ def _maybe_invert(
     inv_direction = "SELL" if direction == "BUY" else "BUY" if direction == "SELL" else direction
 
     if not entry:
-        return inv_direction, sl, tp   # can't mirror without entry — leave as-is
+        return inv_direction, sl, tp   # can't mirror without entry: leave as-is
 
     inv_sl: Optional[float] = None
     inv_tp: Optional[float] = None
@@ -327,7 +327,7 @@ def _proportional_close_volume(
     if not total or total <= 0:
         log.error(
             "[%s] Partial close for %s: master total volume unknown "
-            "(signal=%s, stored=%s) — cannot compute ratio",
+            "(signal=%s, stored=%s): cannot compute ratio",
             account_id, main_ticket, main_total_volume, pos.get("main_volume"),
         )
         return None
@@ -335,7 +335,7 @@ def _proportional_close_volume(
     clone_volume = pos.get("volume") or 0
     if clone_volume <= 0:
         log.error(
-            "[%s] Partial close for %s: clone volume unknown — the Executor "
+            "[%s] Partial close for %s: clone volume unknown: the Executor "
             "never reported a fill size for this position",
             account_id, main_ticket,
         )

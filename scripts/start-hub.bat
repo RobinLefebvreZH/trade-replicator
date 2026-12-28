@@ -29,7 +29,7 @@ if errorlevel 1 (
 
 if not exist ".env" (
   copy ".env.example" ".env" >nul
-  echo Created .env from .env.example — review it before trading.
+  echo Created .env from .env.example: review it before trading.
 )
 
 for /f "tokens=2 delims==" %%p in ('findstr /b "HUB_PORT=" .env 2^>nul') do set "PORT=%%p"

@@ -1,4 +1,4 @@
-"""Trade Replicator Hub — central orchestrator.
+"""Trade Replicator Hub: central orchestrator.
 
 Routes
 ------
@@ -44,7 +44,7 @@ logging.basicConfig(
 log = logging.getLogger("hub")
 
 # ---------------------------------------------------------------------------
-# Kill switch — file-based so any process can read/write it
+# Kill switch: file-based so any process can read/write it
 # ---------------------------------------------------------------------------
 KILL_SWITCH_PATH = Path(os.getenv("KILL_SWITCH_PATH", "data/KILL_SWITCH"))
 
@@ -56,14 +56,14 @@ def _kill_switch_active() -> bool:
 def _enable_kill_switch():
     KILL_SWITCH_PATH.parent.mkdir(parents=True, exist_ok=True)
     KILL_SWITCH_PATH.touch()
-    log.critical("KILL SWITCH ENABLED — all new signal execution halted")
-    alerting.alert("KILL SWITCH ENABLED — trade replication halted", level="ERROR")
+    log.critical("KILL SWITCH ENABLED: all new signal execution halted")
+    alerting.alert("KILL SWITCH ENABLED: trade replication halted", level="ERROR")
 
 
 def _disable_kill_switch():
     KILL_SWITCH_PATH.unlink(missing_ok=True)
-    log.info("Kill switch cleared — resuming normal operation")
-    alerting.alert("Kill switch cleared — trade replication resumed", level="INFO")
+    log.info("Kill switch cleared: resuming normal operation")
+    alerting.alert("Kill switch cleared: trade replication resumed", level="INFO")
 
 
 # ---------------------------------------------------------------------------
@@ -116,7 +116,7 @@ def _process_signal(raw: dict) -> dict:
     if _MAIN_LOGIN:
         login = _signal_login(raw)
         if login != _MAIN_LOGIN:
-            log.error("Signal from login %s ignored — only the main account %s may "
+            log.error("Signal from login %s ignored: only the main account %s may "
                       "publish. Is WatcherEA attached to the wrong account?",
                       login or "?", _MAIN_LOGIN)
             alerting.alert(f"WatcherEA is running on account {login or '?'} instead of "
@@ -134,14 +134,14 @@ def _process_signal(raw: dict) -> dict:
         if existing:
             n = database.count_commands_for_signal(existing["id"])
             log.info(
-                "Duplicate event_id=%s (already stored as signal %d) — "
+                "Duplicate event_id=%s (already stored as signal %d): "
                 "returning cached result, not re-dispatching",
                 event_id, existing["id"],
             )
             return {"status": "duplicate", "commands": n}
 
     if _kill_switch_active():
-        log.warning("Kill switch active — signal %s ignored", raw.get("event_type"))
+        log.warning("Kill switch active: signal %s ignored", raw.get("event_type"))
         return {"status": "killed", "commands": 0}
 
     # Block new opens/pending during an active news window
@@ -189,7 +189,7 @@ def _process_signal(raw: dict) -> dict:
         # on event_id is the authority.
         existing = database.find_signal_by_event_id(event_id) or {}
         n = database.count_commands_for_signal(existing.get("id", -1))
-        log.info("Duplicate event_id=%s caught at insert — not re-dispatched", event_id)
+        log.info("Duplicate event_id=%s caught at insert: not re-dispatched", event_id)
         return {"status": "duplicate", "commands": n}
 
     log.info(
@@ -198,7 +198,7 @@ def _process_signal(raw: dict) -> dict:
         signal.direction or "", signal.ticket_id,
     )
 
-    # Handle RECONCILE separately — not fanned out as commands
+    # Handle RECONCILE separately: not fanned out as commands
     if signal.event_type == "RECONCILE_BEGIN":
         with _reconcile_lock:
             _main_positions.clear()
@@ -232,7 +232,7 @@ def _process_signal(raw: dict) -> dict:
 
         if account.circuit_broken:
             log.warning(
-                "[%s] Circuit broken — skipping signal %d", account.id, signal_id
+                "[%s] Circuit broken: skipping signal %d", account.id, signal_id
             )
             continue
 
@@ -263,7 +263,7 @@ def _run_reconcile():
         snapshot = list(_main_positions.values())
     account_ids = [a.id for a in get_all_accounts() if a.enabled]
     # Until the Watcher has sent a full snapshot, an empty map means "don't
-    # know", not "main is flat" — comparing would flag every clone position.
+    # know", not "main is flat": comparing would flag every clone position.
     if _have_snapshot.is_set():
         reconciler.run_reconciliation(snapshot, account_ids)
     reconciler.check_stale_accounts(account_ids)
@@ -274,7 +274,7 @@ _EQUITY_KEEP_DAYS = int(os.getenv("EQUITY_KEEP_DAYS", "30"))
 
 
 def _background_monitor():
-    """Runs in a daemon thread — checks circuit breakers every 30 s."""
+    """Runs in a daemon thread: checks circuit breakers every 30 s."""
     last_reconcile = time.time()
     last_purge = 0.0
     while True:
@@ -304,7 +304,7 @@ def _background_monitor():
                     state.get("broken_reason") or ""
                 ).startswith("Daily loss") and database.is_new_day_since_break(account.id):
                     database.set_circuit_broken(account.id, False, "")
-                    log.info("[%s] New trading day — daily circuit breaker cleared", account.id)
+                    log.info("[%s] New trading day: daily circuit breaker cleared", account.id)
                     alerting.alert(
                         f"Account {account.id}: new day, daily-loss circuit breaker cleared",
                         level="INFO",
@@ -322,7 +322,7 @@ def _background_monitor():
                         f"(limit: -{account.daily_loss_limit_pct}%)",
                     )
                     alerting.alert(
-                        f"⚠️ Account {account.id} circuit-broken: "
+                        f"Account {account.id} circuit-broken: "
                         f"daily loss {pnl_pct:.2f}% exceeds limit "
                         f"{account.daily_loss_limit_pct}%",
                         level="ERROR",
@@ -360,7 +360,7 @@ def _sweep_stranded_commands():
         else:
             database.requeue_command(cmd_id)
             log.warning(
-                "[%s] Command %d stranded in DISPATCHED for >%ds — requeued "
+                "[%s] Command %d stranded in DISPATCHED for >%ds: requeued "
                 "(attempt %d)", acct, cmd_id, _DISPATCH_TIMEOUT, tries + 1,
             )
 
@@ -530,7 +530,7 @@ def get_pending_commands(account_id: str):
     login = str(body.get("login") or "")
     expected = account.login
     if login and ((expected and login != expected) or (_MAIN_LOGIN and login == _MAIN_LOGIN)):
-        log.error("[%s] Executor checked in from login %s (expected %s) — refused",
+        log.error("[%s] Executor checked in from login %s (expected %s): refused",
                   account_id, login, expected or "not the main account")
         return jsonify([]), 200
 
@@ -564,7 +564,7 @@ def get_pending_commands(account_id: str):
         except (json.JSONDecodeError, TypeError):
             pass
         # Balance may have been unknown when the signal arrived (Executor not
-        # yet checked in). It is known now — this very request carried it.
+        # yet checked in). It is known now: this very request carried it.
         if entry.get("risk_amount") is None and "sl_pips" in entry and balance:
             entry["risk_amount"] = float(balance) * account.risk_pct / 100.0
         result.append(entry)
@@ -627,7 +627,7 @@ def command_result(cmd_id: int):
                         if not filled_volume:
                             log.warning(
                                 "[%s] OPEN %s succeeded but reported no fill "
-                                "volume — partial closes on this position "
+                                "volume: partial closes on this position "
                                 "cannot be sized. Update ExecutorEA.",
                                 account_id, main_ticket,
                             )
@@ -917,7 +917,7 @@ def positions():
             "direction":   m.get("direction"),
             "volume":      m.get("volume"),
             "copies":      copies,
-            # An enabled account with no copy of an open main trade is drift —
+            # An enabled account with no copy of an open main trade is drift -
             # unless the Executor simply has not filled it yet.
             "missing":     sorted(a for a in account_ids if a not in covered),
         })
@@ -1040,13 +1040,13 @@ def create_app() -> Flask:
         log.info("Loaded environment from %s", ENV_PATH)
     else:
         log.warning(
-            "No environment loaded (%s) — using defaults for DB_PATH, "
+            "No environment loaded (%s): using defaults for DB_PATH, "
             "alerting, host and port.", ENV_ERROR or "unknown reason",
         )
 
     if not os.getenv("ALERT_TELEGRAM_TOKEN") and not os.getenv("ALERT_WEBHOOK_URL"):
         log.warning(
-            "No alert transport configured — circuit breakers, failed "
+            "No alert transport configured: circuit breakers, failed "
             "commands and stale accounts will NOT notify you."
         )
 

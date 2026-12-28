@@ -2,7 +2,7 @@
 # ---------------------------------------------------------------------------
 # All monetary values are in the account's base currency (typically USD).
 # risk_pct: percentage of current balance to risk per trade
-# daily_loss_limit_pct: circuit breaker — disables account for the rest of the
+# daily_loss_limit_pct: circuit breaker: disables account for the rest of the
 #   day if daily floating loss exceeds this % of starting balance
 # symbol_suffix / symbol_prefix / symbol_mappings: applied to remap main-account
 #   symbols to this broker's naming (e.g. "EURUSD" → "EURUSD.a")
@@ -43,7 +43,7 @@ accounts:
   #   lot_step: 0.01
   #   daily_loss_limit_pct: 3.0
 
-  # MatchTrader account (stub — needs broker API docs and credentials)
+  # MatchTrader account (stub: needs broker API docs and credentials)
   # mt_funded_01:
   #   platform: MATCHTRADE
   #   enabled: false

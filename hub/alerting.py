@@ -1,9 +1,9 @@
-"""Alert dispatch — Telegram bot and/or generic webhook.
+"""Alert dispatch: Telegram bot and/or generic webhook.
 
 Configure via environment variables:
-  ALERT_TELEGRAM_TOKEN   — bot token
-  ALERT_TELEGRAM_CHAT_ID — chat/group ID (can be a negative number for groups)
-  ALERT_WEBHOOK_URL      — generic POST webhook (optional, fires alongside Telegram)
+  ALERT_TELEGRAM_TOKEN  : bot token
+  ALERT_TELEGRAM_CHAT_ID: chat/group ID (can be a negative number for groups)
+  ALERT_WEBHOOK_URL     : generic POST webhook (optional, fires alongside Telegram)
 """
 
 import logging
@@ -26,8 +26,7 @@ def alert(message: str, level: str = "ERROR"):
 
 
 def _dispatch(message: str, level: str):
-    prefix = {"ERROR": "🔴", "WARN": "🟡", "INFO": "🟢"}.get(level, "❗")
-    full = f"{prefix} Trade Replicator [{level}]\n{message}"
+    full = f"Trade Replicator [{level}]\n{message}"
 
     if _TELEGRAM_TOKEN and _TELEGRAM_CHAT:
         _send_telegram(full)

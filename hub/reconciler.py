@@ -55,7 +55,7 @@ def run_reconciliation(main_positions: List[Dict[str, Any]], account_ids: List[s
         else:
             if previous and (previous[0] or previous[1]):
                 alerting.alert(f"Account {account_id}: back in sync with main", level="INFO")
-            log.debug("[%s] Reconcile OK — %d positions match", account_id, len(main_tickets))
+            log.debug("[%s] Reconcile OK: %d positions match", account_id, len(main_tickets))
 
 
 def check_stale_accounts(account_ids: List[str]):
@@ -76,7 +76,7 @@ def check_stale_accounts(account_ids: List[str]):
                     continue
                 _stale_alerted.add(account_id)
                 alerting.alert(
-                    f"Account {account_id} last seen {last_seen_str} — "
+                    f"Account {account_id} last seen {last_seen_str}: "
                     f"Executor may be down.",
                     level="WARN",
                 )

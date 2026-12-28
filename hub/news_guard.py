@@ -47,8 +47,8 @@ _CALENDAR_URLS = [
 # ---------------------------------------------------------------------------
 # Shared state  (all access protected by _state_lock)
 # ---------------------------------------------------------------------------
-_events:            List[Dict] = []   # high impact only — drives the trade block
-_all_events:        List[Dict] = []   # every impact — drives the dashboard ticker
+_events:            List[Dict] = []   # high impact only: drives the trade block
+_all_events:        List[Dict] = []   # every impact: drives the dashboard ticker
 _last_refresh:      Optional[datetime] = None
 _last_attempt:      Optional[datetime] = None
 _fail_alerted:      bool = False
@@ -73,7 +73,7 @@ def start():
     t = threading.Thread(target=_loop, daemon=True, name="news_guard")
     t.start()
     log.info(
-        "NewsGuard started — ±%d min window around ForexFactory red events",
+        "NewsGuard started: ±%d min window around ForexFactory red events",
         _WINDOW_BEFORE.seconds // 60,
     )
 
@@ -89,7 +89,7 @@ def is_blocked(symbol: str) -> bool:
 def get_upcoming(hours: int = 30, limit: int = 40) -> List[Dict]:
     """Calendar entries from the last hour to `hours` ahead, for the ticker.
 
-    All impact levels, not just the high-impact ones the trade block uses —
+    All impact levels, not just the high-impact ones the trade block uses -
     the ticker is informational.
     """
     now = datetime.now(timezone.utc)
@@ -185,16 +185,16 @@ def _fetch_calendar():
             _all_events.clear()
             _all_events.extend(every)
             _last_refresh = datetime.now(timezone.utc)
-        log.info("NewsGuard: calendar updated — %d high-impact events loaded", len(fetched))
+        log.info("NewsGuard: calendar updated: %d high-impact events loaded", len(fetched))
         if _fail_alerted:
             _fail_alerted = False
-            alerting.alert("News calendar reachable again — news guard active", level="INFO")
+            alerting.alert("News calendar reachable again: news guard active", level="INFO")
     else:
-        log.warning("NewsGuard: all calendar fetches failed — using cached events (%d); "
+        log.warning("NewsGuard: all calendar fetches failed: using cached events (%d); "
                     "retrying in %d min", len(_events), _RETRY_FAILED_MIN)
         if not _events and not _fail_alerted:
             _fail_alerted = True
-            alerting.alert("News calendar could not be downloaded — the news guard is "
+            alerting.alert("News calendar could not be downloaded: the news guard is "
                            "NOT protecting trades until it can.", level="WARN")
 
 
@@ -249,7 +249,7 @@ def _check_windows():
             _on_window_close(prev_name, prev_currencies)
 
         elif active_currencies and was_active and active_currencies != _window_currencies:
-            # Additional event started while one was already active — merge currencies
+            # Additional event started while one was already active: merge currencies
             new_ones = active_currencies - _window_currencies
             if new_ones:
                 _window_currencies |= new_ones
@@ -261,7 +261,7 @@ def _check_windows():
 # ---------------------------------------------------------------------------
 
 def _on_window_open(event_name: str, currencies: Set[str]):
-    log.warning("NewsGuard OPEN — %s (%s)", event_name, ", ".join(sorted(currencies)))
+    log.warning("NewsGuard OPEN: %s (%s)", event_name, ", ".join(sorted(currencies)))
 
     accounts     = get_all_accounts()
     removed_count = 0
@@ -278,7 +278,7 @@ def _on_window_open(event_name: str, currencies: Set[str]):
 
             tp = pos.get("tp") or 0.0
             if tp == 0.0:
-                continue   # Already has no TP — nothing to remove
+                continue   # Already has no TP: nothing to remove
 
             sl          = pos.get("sl") or 0.0
             main_ticket = pos.get("main_ticket", "")
@@ -325,7 +325,7 @@ def _on_window_open(event_name: str, currencies: Set[str]):
 # ---------------------------------------------------------------------------
 
 def _on_window_close(event_name: str, currencies: Set[str]):
-    log.info("NewsGuard CLOSED — %s", event_name)
+    log.info("NewsGuard CLOSED: %s", event_name)
 
     backups        = database.get_active_news_tp_backups()
     restored_count = 0

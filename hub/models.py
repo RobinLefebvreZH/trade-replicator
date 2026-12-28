@@ -64,7 +64,7 @@ class AccountConfig:
     symbol_mappings: Dict[str, str] = field(default_factory=dict)
     inverse: bool = False          # take the opposite side of every main trade
     login: str = ""                # MT5 login number this clone must run on
-    # Runtime state — filled from DB
+    # Runtime state: filled from DB
     current_balance: Optional[float] = None
     current_equity: Optional[float] = None
     circuit_broken: bool = False

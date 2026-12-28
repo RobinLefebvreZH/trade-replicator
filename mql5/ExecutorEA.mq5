@@ -1,6 +1,6 @@
 //+------------------------------------------------------------------+
 //| ExecutorEA.mq5                                                   |
-//| Trade Command Executor — runs on each MT5 CLONE account          |
+//| Trade Command Executor: runs on each MT5 CLONE account          |
 //|                                                                  |
 //| Setup (per clone terminal):                                      |
 //|   1. Compile and attach to ANY chart (preferably a 1-min chart). |
@@ -13,7 +13,7 @@
 //|                                                                  |
 //| Lot sizing: if the Hub sends risk_amount + sl_pips, this EA     |
 //| calculates the lot size using MT5's live SYMBOL_TRADE_TICK_VALUE |
-//| (most accurate — reacts to live exchange rates).                 |
+//| (most accurate: reacts to live exchange rates).                 |
 //+------------------------------------------------------------------+
 #property copyright "Trade Replicator"
 #property version   "1.50"
@@ -31,7 +31,7 @@ input string InpHubBaseURL     = "http://127.0.0.1:5001"; // Hub base URL (no tr
 input string InpAccountID      = "mt5_demo_01";                      // Account ID (must match accounts.yaml)
 input int    InpPollMs         = 1000;   // Poll interval (ms)
 input int    InpHTTPTimeoutMs  = 5000;   // HTTP timeout (ms)
-input bool   InpDryRun         = true;   // Dry run — log commands but place no orders
+input bool   InpDryRun         = true;   // Dry run: log commands but place no orders
 input int    InpMagicNumber    = 202506; // Magic number for orders placed by this EA
 input int    InpSlippage       = 30;     // Max slippage in points
 input bool   InpVerboseLog     = false;  // Verbose logging
@@ -107,7 +107,7 @@ int OnInit()
        AccountInfoInteger(ACCOUNT_MARGIN_MODE) == ACCOUNT_MARGIN_MODE_RETAIL_NETTING)
     {
         Alert("ExecutorEA: this is a NETTING account. Copies cannot be tracked "
-              "individually here — use a hedging account, or set InpAllowNetting.");
+              "individually here: use a hedging account, or set InpAllowNetting.");
         return INIT_FAILED;
     }
 
@@ -272,7 +272,7 @@ void DispatchCommand(const string j)
         {
             double widened = (direction == "BUY") ? ref - minDist : ref + minDist;
             Print("ExecutorEA: SL ", DoubleToString(sl, _Digits), " is inside the broker's ",
-                  DoubleToString(minDist, _Digits), " stop distance — moved to ",
+                  DoubleToString(minDist, _Digits), " stop distance: moved to ",
                   DoubleToString(widened, _Digits), " and lots recomputed");
             sl = widened;
             slDistance = minDist;
@@ -305,7 +305,7 @@ void DispatchCommand(const string j)
         ReportResult(cmdId, false, "",
                      "Lot " + DoubleToString(volume, 2) +
                      " is below the account min_lot " + DoubleToString(acctMinLot, 2) +
-                     " — skipped", 0.0);
+                     ": skipped", 0.0);
         return;
     }
 
@@ -357,7 +357,7 @@ bool DoOpen(const string symbol,
 {
     // Idempotency: this command may be a re-send (lost result report, Hub
     // restart) or the master's pending order just filled and our copy of it
-    // filled too. Either way the position already exists — don't open another.
+    // filled too. Either way the position already exists: don't open another.
     ulong existing = FindPosition(mainTicket, cloneTicket);
     if(existing != 0 && PositionSelectByTicket(existing))
     {
@@ -383,7 +383,7 @@ bool DoOpen(const string symbol,
     volume = SnapLots(symbol, volume);
     if(volume <= 0.0)
     {
-        msg = "Lot size below minimum — skipped";
+        msg = "Lot size below minimum: skipped";
         return false;
     }
     SetFillingFor(symbol);
@@ -494,7 +494,7 @@ bool DoPartialClose(const string mainTicket, const string cloneTicket,
     if(closeVol <= 0.0)
     {
         closeVol = 0.0;
-        msg = "Proportional close is below the minimum lot — position left unchanged";
+        msg = "Proportional close is below the minimum lot: position left unchanged";
         return true;
     }
     if(closeVol >= posVol)
@@ -550,7 +550,7 @@ bool DoModify(const string mainTicket, const string cloneTicket,
             if(SamePrice(sym, PositionGetDouble(POSITION_SL), sl) &&
                SamePrice(sym, PositionGetDouble(POSITION_TP), tp))
             {
-                msg = "SL/TP already set — no change";
+                msg = "SL/TP already set: no change";
                 return true;
             }
         }
@@ -684,7 +684,7 @@ bool DoPendingModify(const string mainTicket, const string cloneTicket,
            SamePrice(sym, OrderGetDouble(ORDER_SL), sl) &&
            SamePrice(sym, OrderGetDouble(ORDER_TP), tp))
         {
-            msg = "Order already matches — no change";
+            msg = "Order already matches: no change";
             return true;
         }
     }
@@ -742,7 +742,7 @@ double CalcLots(const string symbol, double slPips, double slDistance, double ri
 
     if(tickValue <= 0.0 || tickSize <= 0.0 || (slPips <= 0.0 && slDistance <= 0.0))
     {
-        Print("ExecutorEA: CalcLots — missing tick data for ", symbol);
+        Print("ExecutorEA: CalcLots: missing tick data for ", symbol);
         return 0.0;
     }
 
@@ -771,7 +771,7 @@ double SnapLots(const string symbol, double lots)
     lots = MathFloor(lots / step) * step;
     lots = NormalizeDouble(lots, 2);
 
-    if(lots < minLot) return 0.0;                    // Below minimum — reject
+    if(lots < minLot) return 0.0;                    // Below minimum: reject
     if(lots > maxLot) lots = NormalizeDouble(maxLot, 2);
 
     return lots;
@@ -819,7 +819,7 @@ ulong FindPosition(const string mainTicket, const string cloneTicket)
 }
 
 //+------------------------------------------------------------------+
-//| Find this copy's pending order — same two-step lookup            |
+//| Find this copy's pending order: same two-step lookup            |
 //+------------------------------------------------------------------+
 ulong FindOrder(const string mainTicket, const string cloneTicket)
 {
@@ -934,7 +934,7 @@ string EscapeJson(const string s)
 }
 
 //+------------------------------------------------------------------+
-//| JSON helpers — parse flat key:"value" and key:number             |
+//| JSON helpers: parse flat key:"value" and key:number             |
 //+------------------------------------------------------------------+
 double ParseDbl(const string json, const string key)
 {

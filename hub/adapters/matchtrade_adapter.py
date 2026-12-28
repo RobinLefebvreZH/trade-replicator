@@ -1,4 +1,4 @@
-"""MatchTrader clone adapter — STUB.
+"""MatchTrader clone adapter: STUB.
 
 Build status: blocked pending broker-issued per-account API credentials
 and broker-specific MatchTrader API documentation (auth flow, order
@@ -36,7 +36,7 @@ def dispatch(
     log.warning(
         "[%s] MatchTrader dispatch skipped: %s", account.id, _NOT_IMPLEMENTED_MSG
     )
-    # Return None — no command created. When the adapter is implemented,
+    # Return None: no command created. When the adapter is implemented,
     # it will either call the API directly (returning a command id after
     # recording the result) or store a PENDING command and execute it here.
     return None

@@ -11,12 +11,12 @@ VENV="${HUB_VENV:-$HOME/.venvs/trade-replicator}"
 
 if [ ! -x "$VENV/bin/python" ]; then
   echo "Creating the Python environment in $VENV …"
-  python3 -m venv "$VENV" || { echo "Could not create $VENV — is Python 3 installed?"; read -r; exit 1; }
+  python3 -m venv "$VENV" || { echo "Could not create $VENV: is Python 3 installed?"; read -r; exit 1; }
 fi
 
 source "$VENV/bin/activate"
 
-# Only touch pip when something is actually missing — it is slow, and on a
+# Only touch pip when something is actually missing: it is slow, and on a
 # healthy environment there is nothing to do.
 if ! python -c "import flask, yaml, requests, dotenv" 2>/dev/null; then
   echo "Installing dependencies …"
@@ -28,5 +28,5 @@ PORT=$(grep -E '^HUB_PORT=' .env 2>/dev/null | cut -d= -f2 | tr -d '[:space:]')
 PORT=${PORT:-5001}
 ( sleep 2; open "http://127.0.0.1:${PORT}" >/dev/null 2>&1 ) &
 
-echo "Hub starting on http://127.0.0.1:${PORT} — press Ctrl+C to stop."
+echo "Hub starting on http://127.0.0.1:${PORT}: press Ctrl+C to stop."
 exec python -u -m hub.main

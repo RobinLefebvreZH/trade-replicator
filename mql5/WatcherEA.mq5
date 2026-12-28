@@ -1,19 +1,19 @@
 //+------------------------------------------------------------------+
 //| WatcherEA.mq5                                                    |
-//| Trade Signal Publisher — attaches to the MAIN account only       |
+//| Trade Signal Publisher: attaches to the MAIN account only       |
 //|                                                                  |
 //| Setup:                                                           |
 //|   1. Compile and attach to ANY chart on the main MT5 terminal.   |
 //|   2. In MT5: Tools > Options > Expert Advisors > Allow           |
-//|      WebRequest for listed URL — add your Hub URL.               |
+//|      WebRequest for listed URL: add your Hub URL.               |
 //|   3. Set InpHubURL to match your Hub's /signal endpoint.         |
 //|                                                                  |
-//| This EA has NO trading permissions — it only observes and sends  |
+//| This EA has NO trading permissions: it only observes and sends  |
 //| HTTP notifications to the Hub.                                   |
 //+------------------------------------------------------------------+
 #property copyright "Trade Replicator"
 #property version   "1.40"
-#property description "Main-account trade event publisher. Read-only — places no orders."
+#property description "Main-account trade event publisher. Read-only: places no orders."
 #property strict
 
 //--- Input parameters
@@ -44,7 +44,7 @@ long     g_seq          = 0;
 //--- Outbound signal queue.
 //    OnTradeTransaction only ever appends here; all HTTP happens in OnTimer.
 //    WebRequest is synchronous and MT5 delivers trade transactions serially,
-//    so sending inline could stall — and ultimately drop — trade events
+//    so sending inline could stall: and ultimately drop: trade events
 //    exactly when the market is moving fastest.
 string   g_queue[];
 int      g_queueTries[];
@@ -140,7 +140,7 @@ void OnTradeTransaction(const MqlTradeTransaction& trans,
 //+------------------------------------------------------------------+
 void HandleDealAdded(const MqlTradeTransaction& trans)
 {
-    // History may not contain the deal yet — select to verify
+    // History may not contain the deal yet: select to verify
     if(!HistoryDealSelect(trans.deal))
     {
         // Try requesting history for last 1 second
@@ -513,7 +513,7 @@ string OrderTypeStr(long orderType)
 //+------------------------------------------------------------------+
 void SendToHub(const string payload)
 {
-    // Enqueue only — never blocks the caller. Stamps a stable event_id that
+    // Enqueue only: never blocks the caller. Stamps a stable event_id that
     // is reused across retries so the Hub can discard duplicates instead of
     // opening a second position on every clone.
     string withId = payload;
@@ -524,7 +524,7 @@ void SendToHub(const string payload)
 
     if(n >= InpMaxQueue)
     {
-        Print("WatcherEA: queue full (", n, ") — dropping oldest signal");
+        Print("WatcherEA: queue full (", n, "): dropping oldest signal");
         QueueRemoveAt(0);
         n = ArraySize(g_queue);
     }
@@ -602,7 +602,7 @@ void FlushQueue()
         if(g_queueTries[i] >= InpMaxSendRetries)
         {
             Print("WatcherEA: GIVING UP on signal after ", g_queueTries[i],
-                  " failed sends — clones are now out of sync: ", g_queue[i]);
+                  " failed sends: clones are now out of sync: ", g_queue[i]);
             QueueRemoveAt(i);
             continue;
         }

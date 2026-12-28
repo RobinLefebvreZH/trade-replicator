@@ -19,8 +19,8 @@ CLONE_LOGIN = "10000002"
 _tmp = tempfile.mkdtemp()
 _cfg = Path(_tmp) / "config"
 _cfg.mkdir()
-# The suite provisions its own accounts.yaml so it never depends on — or
-# reveals — the installation's private config, and runs the same on CI.
+# The suite provisions its own accounts.yaml so it never depends on: or
+# reveals: the installation's private config, and runs the same on CI.
 (_cfg / "accounts.yaml").write_text(f"""
 accounts:
   clone_01:
@@ -221,7 +221,7 @@ class HubTest(unittest.TestCase):
     def test_non_retryable_failure_given_up_and_phantom_cleared(self):
         self.open_main(pos="7001")
         c = self.checkin()[0]
-        self.report(c["id"], status="FAILED", ticket="", msg="Lot size below minimum — skipped")
+        self.report(c["id"], status="FAILED", ticket="", msg="Lot size below minimum: skipped")
         with database.get_db() as conn:
             conn.execute("UPDATE commands SET completed_at=datetime('now','-1 hour')")
         cmd = database.fetch_failed_commands()[0]
@@ -356,7 +356,7 @@ class HubTest(unittest.TestCase):
         self.assertEqual(self.checkin()[0]["clone_ticket"], "7001")
 
     def test_unknown_clone_ticket_is_empty_not_missing(self):
-        """A CLOSE for a position the clone never opened still dispatches —
+        """A CLOSE for a position the clone never opened still dispatches -
         the Executor treats 'nothing to close' as success."""
         self.signal(event_type="CLOSE", symbol="EURUSD", position_id="4201",
                     ticket_id="4202", volume=1, close_volume=1)

@@ -179,7 +179,7 @@
   .steps li:last-child{border-bottom:none}
   .steps .mark{width:20px;height:20px;border-radius:50%;flex:none;display:grid;place-items:center;
                font-size:12px;font-weight:700;background:#eef0f3;color:var(--quiet)}
-  .steps .mark.done{background:var(--ok-bg);color:var(--ok)}
+  .steps .mark.done{background:var(--ok);color:#fff}
   .steps .mark.todo{background:var(--warn-bg);color:var(--warn)}
   .steps .txt b{display:block;font-weight:600}
   .steps .txt span{color:var(--mid);font-size:13px}
@@ -219,6 +219,8 @@
     border-radius:var(--radius);text-decoration:none;color:inherit;margin-bottom:10px}
   .docs a:hover{border-color:var(--line-strong);background:#fafbfc}
   .docs b{display:block} .docs span{color:var(--mid);font-size:13px}
+  .docicon{flex:none;width:40px;font-size:10px;font-weight:700;letter-spacing:.08em;
+    color:var(--quiet);border:1px solid var(--line);border-radius:6px;padding:3px 0;text-align:center}
   .exports{display:flex;gap:8px;flex-wrap:wrap;margin:6px 0 18px}
   .mini{width:100%;height:120px;display:block;margin:4px 0 16px}
   .mini path.line{stroke:var(--ok)} .mini path.area{fill:rgba(26,127,75,.10)}
@@ -333,7 +335,7 @@
   <section>
     <div class="panel">
       <div class="phead">
-        <h3>Equity — <span id="chart-acct">—</span></h3>
+        <h3>Equity, <span id="chart-acct">-</span></h3>
         <div class="right seg" id="ranges">
           <button data-h="6">6h</button>
           <button data-h="24" aria-pressed="true">24h</button>
@@ -346,7 +348,7 @@
                role="img" aria-label="Equity over time"></svg>
           <div class="tip" id="tip"></div>
         </figure>
-        <div class="empty" id="chart-empty">No equity samples yet — they start once an Executor checks in.</div>
+        <div class="empty" id="chart-empty">No equity samples yet: they start once an Executor checks in.</div>
       </div>
     </div>
   </section>
@@ -374,8 +376,8 @@
 <aside class="drawer" id="drawer" role="dialog" aria-modal="true" aria-label="Profile">
   <div class="dhead">
     <span class="avatar" aria-hidden="true">RL</span>
-    <span class="who"><b id="who-name">Trade Replicator</b><span id="who-sub">—</span></span>
-    <span class="right"><button class="quiet" onclick="closeDrawer()" aria-label="Close">✕</button></span>
+    <span class="who"><b id="who-name">Trade Replicator</b><span id="who-sub">-</span></span>
+    <span class="right"><button class="quiet" onclick="closeDrawer()">Close</button></span>
   </div>
   <div class="dtabs">
     <button id="tab-performance" aria-selected="true" onclick="showTab('performance')">Performance</button>
@@ -414,15 +416,15 @@
       <p class="muted" style="margin-bottom:12px">Project documentation and the files
         this installation reads.</p>
       <a href="https://github.com/RobinLefebvreZH/trade-replicator#readme" target="_blank" rel="noopener">
-        <span>📘</span><span><b>README</b><span>What it is, how it works, the safety rails,
+        <span class="docicon">DOC</span><span><b>README</b><span>What it is, how it works, the safety rails,
         and the checklist before real money.</span></span></a>
       <a href="https://github.com/RobinLefebvreZH/trade-replicator/blob/main/docs/windows-setup.md"
          target="_blank" rel="noopener">
-        <span>🪟</span><span><b>Windows setup</b><span>Two MT5 terminals, the EAs, running on a
+        <span class="docicon">WIN</span><span><b>Windows setup</b><span>Two MT5 terminals, the EAs, running on a
         VPS, and what a reboot costs you under 2FA.</span></span></a>
-      <a href="/status" target="_blank"><span>🩺</span><span><b>Live status (JSON)</b>
+      <a href="/status" target="_blank"><span class="docicon">API</span><span><b>Live status (JSON)</b>
         <span>Everything the dashboard reads, straight from the Hub.</span></span></a>
-      <a href="/export/trades.csv" target="_blank"><span>📄</span><span><b>All trades (CSV)</b>
+      <a href="/export/trades.csv" target="_blank"><span class="docicon">CSV</span><span><b>All trades (CSV)</b>
         <span>Every realised close, for your own spreadsheet.</span></span></a>
       <p class="muted" style="font-size:13px">Config lives in <code>config/accounts.yaml</code>
         and <code>.env</code> on this machine; neither is served here.</p>
@@ -456,8 +458,8 @@ async function api(method, path, body) {
 
 const esc = s => String(s == null ? '' : s).replace(/[&<>"]/g,
   c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
-const n = (v, d=2) => v == null ? '—' : Number(v).toFixed(d);
-const clock = s => s ? String(s).replace('T',' ').slice(11,19) : '—';
+const n = (v, d=2) => v == null ? '-' : Number(v).toFixed(d);
+const clock = s => s ? String(s).replace('T',' ').slice(11,19) : '-';
 const utc = s => s ? new Date(String(s).replace(' ','T') + 'Z') : null;
 
 function ago(ts) {
@@ -470,7 +472,7 @@ function ago(ts) {
 }
 const agoSeconds = ts => { const d = utc(ts); return d ? (Date.now() - d.getTime())/1000 : Infinity; };
 
-const pct = v => v == null ? '<span class="muted">—</span>'
+const pct = v => v == null ? '<span class="muted">-</span>'
   : `<span class="${v >= 0 ? 'pos' : 'neg'}">${v >= 0 ? '+' : ''}${Number(v).toFixed(2)}%</span>`;
 const dirChip = d => d ? `<span class="chip ${d === 'BUY' ? 'buy' : 'sell'}">${esc(d)}</span>` : '';
 
@@ -496,14 +498,14 @@ function renderStatus() {
   const fails   = S.unack ? S.unack.length : 0;
 
   let state, cls, dot;
-  if (S.kill)                      { state = 'Copying halted — kill switch on'; cls = 'halted'; dot = 'bad'; }
+  if (S.kill)                      { state = 'Copying halted: kill switch on'; cls = 'halted'; dot = 'bad'; }
   else if (!enabled.length)        { state = 'No accounts enabled';             cls = 'problem'; dot = 'warn'; }
   else if (!online.length)         { state = 'No account connected';            cls = 'problem'; dot = 'bad'; }
   else if (broken.length)          { state = `${broken.length} account${broken.length>1?'s':''} circuit-broken`; cls='problem'; dot='bad'; }
   else if (fails)                  { state = `${fails} failed command${fails>1?'s':''}`; cls = 'problem'; dot = 'warn'; }
   else if (online.length < enabled.length) { state = `${online.length} of ${enabled.length} accounts online`; cls='problem'; dot='warn'; }
-  else if (dry.length === enabled.length) { state = 'Dry run — nothing is being traded'; cls='problem'; dot='warn'; }
-  else if (dry.length)             { state = `Copying — ${dry.length} of ${enabled.length} in dry run`;
+  else if (dry.length === enabled.length) { state = 'Dry run: nothing is being traded'; cls='problem'; dot='warn'; }
+  else if (dry.length)             { state = `Copying: ${dry.length} of ${enabled.length} in dry run`;
                                      cls = 'problem'; dot = 'warn'; }
   else                             { state = 'Copying'; cls = ''; dot = 'ok live'; }
 
@@ -537,7 +539,7 @@ function renderStatus() {
       btn.classList.remove('holding');
       try {
         await api('POST', S.kill ? '/control/resume' : '/control/kill');
-        toast(S.kill ? 'Copying resumed' : 'Kill switch on — new signals are ignored', S.kill ? 'ok' : 'bad');
+        toast(S.kill ? 'Copying resumed' : 'Kill switch on: new signals are ignored', S.kill ? 'ok' : 'bad');
       } catch (err) { toast(err.message, 'bad'); }
       refresh();
     }, 1000);
@@ -565,7 +567,7 @@ function renderSetup() {
   const connected = steps[1][0] && steps[2][0];
   document.getElementById('setup').style.display = connected ? 'none' : '';
   document.getElementById('steps').innerHTML = steps.map(([ok, title, hint]) => `
-    <li><span class="mark ${ok ? 'done' : 'todo'}">${ok ? '✓' : '!'}</span>
+    <li><span class="mark ${ok ? 'done' : 'todo'}">${ok ? '' : '!'}</span>
       <span class="txt"><b>${title}</b><span>${hint}</span></span></li>`).join('');
 }
 
@@ -636,7 +638,7 @@ function renderPositions(data) {
         <td class="sym">${esc((o.copies[0]||{}).account_id || '')}
           <div class="state-sm"><span class="chip bad">open on clone, closed on main</span></div></td>
         <td>${dirChip((o.copies[0]||{}).direction)}</td>
-        <td class="r mono">—</td>
+        <td class="r mono">-</td>
         <td class="mono">${o.copies.length}</td>
         <td class="state-col"><span class="chip bad">open on clone, closed on main</span></td>
       </tr>`).join('') + `</tbody></table></div>`;
@@ -667,7 +669,7 @@ function renderCards() {
       <div class="kv">
         <div><div class="k">Balance</div><div class="v">${n(a.balance)}${cur}</div></div>
         <div><div class="k">Open P&amp;L</div><div class="v ${(a.equity_open||0) >= 0 ? 'pos':'neg'}">
-          ${a.equity_open == null ? '—' : (a.equity_open >= 0 ? '+' : '') + n(a.equity_open)}${cur}</div></div>
+          ${a.equity_open == null ? '-' : (a.equity_open >= 0 ? '+' : '') + n(a.equity_open)}${cur}</div></div>
         <div><div class="k">Today</div><div class="v">${pct(a.daily_pnl_pct)}
           <small>limit −${n(a.daily_loss_limit_pct,1)}%</small></div></div>
         <div><div class="k">Risk / trade</div><div class="v">${n(a.risk_pct,2)}<small>%</small></div></div>
@@ -888,7 +890,7 @@ async function loadNews() {
         <span class="muted" style="margin-left:auto">${esc([e.forecast && 'f ' + e.forecast,
           e.previous && 'p ' + e.previous].filter(Boolean).join(' · '))}</span>
       </div>`;
-    }).join('') : `<div class="empty">No calendar events loaded — the Hub could not reach the feed.</div>`;
+    }).join('') : `<div class="empty">No calendar events loaded: the Hub could not reach the feed.</div>`;
   } catch (_) {}
 }
 function renderNewsChip() {
@@ -989,7 +991,7 @@ async function loadPerformance() {
 
 function pickAccount(id) { P.account = id; loadPerformance(); }
 
-const money = (v, cur) => v == null ? '—'
+const money = (v, cur) => v == null ? '-'
   : (v > 0 ? '+' : '') + Number(v).toFixed(2) + (cur ? ' ' + cur : '');
 
 function renderPerformance() {
@@ -1017,7 +1019,7 @@ function renderPerformance() {
     `${label[0].toUpperCase() + label.slice(1)} · generated ${new Date().toLocaleString()}` +
     (P.account ? ' · ' + P.account : '');
   document.getElementById('perf-account').innerHTML = allCurs.length > 1
-    ? `<span class="chip warn">accounts are held in ${allCurs.join(' and ')} —
+    ? `<span class="chip warn">accounts are held in ${allCurs.join(' and ')} -
        shown one account at a time, never summed</span>` : '';
 
   // Percent of the account's own balance, which is the number anyone else asks for.
@@ -1033,13 +1035,13 @@ function renderPerformance() {
   const tiles = [
     ['Net P&L', money(s.net, cur), `${s.trades || 0} closed trade${s.trades === 1 ? '' : 's'}`,
      s.net > 0 ? 'pos' : s.net < 0 ? 'neg' : ''],
-    ['Return', pctGain == null ? '—' : (pctGain > 0 ? '+' : '') + pctGain.toFixed(2) + '%',
+    ['Return', pctGain == null ? '-' : (pctGain > 0 ? '+' : '') + pctGain.toFixed(2) + '%',
      base ? 'of ' + base.toFixed(0) + ' ' + cur : 'balance unknown',
      pctGain > 0 ? 'pos' : pctGain < 0 ? 'neg' : ''],
-    ['Win rate', s.win_rate == null ? '—' : s.win_rate + '%', `${s.wins||0}W · ${s.losses||0}L`, ''],
-    ['Profit factor', s.profit_factor == null ? '—' : s.profit_factor.toFixed(2),
+    ['Win rate', s.win_rate == null ? '-' : s.win_rate + '%', `${s.wins||0}W · ${s.losses||0}L`, ''],
+    ['Profit factor', s.profit_factor == null ? '-' : s.profit_factor.toFixed(2),
      s.profit_factor == null ? 'no losing trade yet' : 'gross win ÷ gross loss', ''],
-    ['Average R', s.avg_r == null ? '—' : (s.avg_r > 0 ? '+' : '') + s.avg_r.toFixed(2) + 'R',
+    ['Average R', s.avg_r == null ? '-' : (s.avg_r > 0 ? '+' : '') + s.avg_r.toFixed(2) + 'R',
      s.total_r == null ? 'needs risk data' : `${s.total_r.toFixed(1)}R total`,
      s.avg_r > 0 ? 'pos' : s.avg_r < 0 ? 'neg' : ''],
     ['Expectancy', money(s.expectancy, cur), 'per trade', ''],
@@ -1063,8 +1065,8 @@ function renderPerformance() {
         <td>${esc(m.month)}</td>
         <td class="r ${m.net >= 0 ? 'pos' : 'neg'}">${money(m.net, '')}</td>
         <td class="r mono">${m.trades}</td>
-        <td class="r mono">${m.win_rate == null ? '—' : m.win_rate + '%'}</td>
-        <td class="r mono">${m.profit_factor == null ? '—' : m.profit_factor.toFixed(2)}</td>
+        <td class="r mono">${m.win_rate == null ? '-' : m.win_rate + '%'}</td>
+        <td class="r mono">${m.profit_factor == null ? '-' : m.profit_factor.toFixed(2)}</td>
       </tr>`).join('')}</tbody></table></div></div>` : '';
 
   const accts = Object.entries(d.accounts || {});
@@ -1077,8 +1079,8 @@ function renderPerformance() {
         <td>${esc(id)}</td>
         <td class="r ${a.net >= 0 ? 'pos' : 'neg'}">${money(a.net, (d.currencies||{})[id] || '')}</td>
         <td class="r mono">${a.trades}</td>
-        <td class="r mono">${a.win_rate == null ? '—' : a.win_rate + '%'}</td>
-        <td class="r mono">${a.avg_r == null ? '—' : a.avg_r.toFixed(2) + 'R'}</td>
+        <td class="r mono">${a.win_rate == null ? '-' : a.win_rate + '%'}</td>
+        <td class="r mono">${a.avg_r == null ? '-' : a.avg_r.toFixed(2) + 'R'}</td>
       </tr>`).join('')}</tbody></table></div></div>` : '';
 }
 
@@ -1144,7 +1146,7 @@ function renderAbout() {
       <th>Account</th><th>EA</th><th>Mode</th><th>Seen</th></tr></thead><tbody>
       ${S.accounts.map(a => `<tr>
         <td>${esc(a.id)}</td>
-        <td class="mono">${esc(a.ea_version || '—')}</td>
+        <td class="mono">${esc(a.ea_version || '-')}</td>
         <td>${a.dry_run ? '<span class="chip warn">dry run</span>' : '<span class="chip ok">live</span>'}</td>
         <td class="mono">${a.last_seen ? ago(a.last_seen) : 'never'}</td>
       </tr>`).join('')}</tbody></table></div></div>`;
