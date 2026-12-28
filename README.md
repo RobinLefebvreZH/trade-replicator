@@ -8,7 +8,8 @@ A self-hosted trade copier for MetaTrader 5. One **main** account is watched; ev
 - **Risk sizing**: the Hub sends a risk amount and the stop distance; the Executor converts that to lots with MT5's live tick values. A 0.10-lot trade on a 100k main account becomes whatever size risks 0.5% of the clone's own balance over the same stop.
 - **Inverse mode**: a clone can take the opposite side of every main trade, with SL and TP mirrored around the entry. Switchable per account while running; open positions keep the side they were opened with.
 - **Safety rails**: kill switch, per-account daily-loss circuit breaker, a news guard around high-impact events, retry with backoff, and reconciliation that flags drift between main and clones.
-- **Dashboard**: equity curve, per-account controls, live signal and command feeds, and a scrolling economic-calendar ticker.
+- **Track record**: every close reports its realised profit, swap and commission, so the Hub keeps a real trade history — net P&L, win rate, profit factor, expectancy, average R, drawdown, by period, month and account — exportable as CSV or JSON, or printable as a one-page PDF to show someone.
+- **Dashboard**: a status bar that answers "is copying working right now?", the positions mirrored at this moment with any drift flagged, per-account cards and controls, an equity curve, and one activity timeline pairing each main event with what every account did about it — including copy latency. Failed commands stay pinned until dismissed, and an Executor in dry run is labelled everywhere.
 
 ```
 trade-replicator/
@@ -22,7 +23,7 @@ trade-replicator/
 ├── mql5/                  WatcherEA.mq5 · ExecutorEA.mq5
 ├── config/                accounts.example.yaml · instruments.yaml
 ├── scripts/               start-hub.bat · run-hub.command · install-autostart.ps1
-├── tests/                 24 end-to-end tests, no MetaTrader needed
+├── tests/                 34 end-to-end tests, no MetaTrader needed
 └── .github/workflows/     CI: tests on Windows and Linux, secret scan
 ```
 
@@ -98,6 +99,10 @@ On macOS, `scripts/run-hub.command` does the same thing.
 | ExecutorEA | `InpExpectedLogin` | Refuse to start on any other login (0 = no check) |
 | ExecutorEA | `InpDryRun` | `true` logs commands and places nothing |
 | ExecutorEA | `InpMarginBuffer` | Share of free margin one copy may use (default 0.90) |
+| ExecutorEA | `InpAllowNetting` | Only for a netting account, where per-copy tracking cannot work |
+
+Dry run and the EA version travel with every check-in, so the dashboard can say
+plainly which accounts are only simulating.
 
 ## Before real money: checklist
 
@@ -114,11 +119,15 @@ On macOS, `scripts/run-hub.command` does the same thing.
 
 | Where | Command | What |
 |---|---|---|
-| repo root | `python tests/test_hub.py` | 24 end-to-end tests; no MetaTrader needed |
+| repo root | `python tests/test_hub.py` | 34 end-to-end tests; no MetaTrader needed |
 | repo root | `scripts\start-hub.bat` | Start the Hub on Windows |
 | repo root | `scripts/run-hub.command` | Start the Hub on macOS |
 | repo root | `powershell -ExecutionPolicy Bypass -File scripts\install-autostart.ps1` | Start the Hub at boot on a VPS |
 | anywhere | `curl 127.0.0.1:5001/status` | Accounts, recent signals and commands as JSON |
+| anywhere | `curl 127.0.0.1:5001/positions` | What is mirrored right now, with drift |
+| anywhere | `curl 127.0.0.1:5001/activity` | Main events with each account's outcome and latency |
+| anywhere | `curl 127.0.0.1:5001/performance` | Track record by period, month and account |
+| anywhere | `curl -O 127.0.0.1:5001/export/trades.csv` | Every realised close as CSV |
 | anywhere | `curl 127.0.0.1:5001/reconcile` | Compare main and clone positions now |
 
 ## Disclaimer

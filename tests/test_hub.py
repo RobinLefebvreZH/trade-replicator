@@ -66,8 +66,9 @@ class HubTest(unittest.TestCase):
 
     def setUp(self):
         with database.get_db() as conn:
-            for t in ("commands", "signals", "clone_positions", "account_overrides",
-                      "news_tp_backup", "daily_pnl", "account_state"):
+            for t in ("trades", "commands", "signals", "clone_positions",
+                      "account_overrides", "news_tp_backup", "daily_pnl",
+                      "account_state", "equity_points"):
                 conn.execute(f"DELETE FROM {t}")
         config._runtime_overrides.clear()
         config.load_all()
@@ -369,11 +370,128 @@ class HubTest(unittest.TestCase):
                     msg="Insufficient free margin for 1.03 lots: needs 3400.00, free 900.00")
         self.assertFalse(main._is_retryable(database.fetch_failed_commands()[0]))
 
+    def test_positions_view_shows_copies_and_drift(self):
+        main._have_snapshot.set()
+        self.open_main(pos="5101", vol=0.1)
+        self.report(self.checkin()[0]["id"], ticket="8001", volume=0.4)
+        self.open_main(pos="5102", vol=0.1)          # dispatched, not filled yet
+
+        view = self.c.get("/positions", environ_base=LOCAL).get_json()
+        rows = {r["main_ticket"]: r for r in view["positions"]}
+        self.assertEqual(set(rows), {"5101", "5102"})
+        self.assertEqual(rows["5101"]["copies"][0]["clone_ticket"], "8001")
+        self.assertEqual(rows["5101"]["missing"], [])
+        # 5102 was dispatched but never filled: pending, not drift
+        self.assertEqual(rows["5102"]["copies"][0]["state"], "pending")
+        self.assertEqual(rows["5101"]["copies"][0]["state"], "open")
+        self.assertEqual(rows["5102"]["missing"], [])
+
+    def test_positions_view_flags_orphans(self):
+        main._have_snapshot.set()
+        self.open_main(pos="5201")
+        self.report(self.checkin()[0]["id"], ticket="8002", volume=0.4)
+        with main._reconcile_lock:
+            main._main_positions.clear()             # master closed elsewhere
+        view = self.c.get("/positions", environ_base=LOCAL).get_json()
+        self.assertEqual(view["positions"], [])
+        self.assertEqual(view["orphans"][0]["main_ticket"], "5201")
+
+    def test_activity_pairs_commands_with_their_signal(self):
+        self.open_main(pos="5301")
+        cmd = self.checkin()[0]
+        self.report(cmd["id"], ticket="8003", volume=0.4)
+        data = self.c.get("/activity", environ_base=LOCAL).get_json()
+        top = data["items"][0]
+        self.assertEqual(top["event_type"], "OPEN")
+        self.assertEqual(len(top["commands"]), 1)
+        self.assertEqual(top["commands"][0]["status"], "SUCCESS")
+        self.assertEqual(top["commands"][0]["payload"]["symbol"], "EURUSD")
+        self.assertIsNotNone(top["commands"][0]["latency_s"])
+
+    def test_failures_stay_pinned_until_acknowledged(self):
+        self.open_main(pos="5401")
+        cmd = self.checkin()[0]
+        self.report(cmd["id"], status="FAILED", ticket="", msg="Open failed: 10019 No money")
+        data = self.c.get("/activity", environ_base=LOCAL).get_json()
+        self.assertEqual([c["id"] for c in data["unacknowledged"]], [cmd["id"]])
+
+        self.c.post(f"/commands/{cmd['id']}/ack", environ_base=LOCAL)
+        data = self.c.get("/activity", environ_base=LOCAL).get_json()
+        self.assertEqual(data["unacknowledged"], [])
+
+    def test_dry_run_is_reported(self):
+        self.c.post(f"/commands/{ACCT}/pending", environ_base=LOCAL,
+                    json={"balance": 10000, "equity": 10000, "login": CLONE_LOGIN,
+                          "dry_run": True, "ea_version": "1.40"})
+        acct = self.c.get("/status", environ_base=LOCAL).get_json()["accounts"][0]
+        self.assertTrue(acct["dry_run"])
+        self.assertEqual(acct["ea_version"], "1.40")
+
+    def _closed_trade(self, pos, net, risk=250.0):
+        """Open on main, fill on the clone, then close it with a realised result."""
+        self.open_main(pos=pos)
+        self.report(self.checkin()[0]["id"], ticket="9" + pos, volume=0.5)
+        self.signal(event_type="CLOSE", symbol="EURUSD", position_id=pos,
+                    ticket_id="c" + pos, volume=1.0, close_volume=1.0)
+        close_cmd = self.checkin()[0]
+        self.c.post(f"/commands/{close_cmd['id']}/result", environ_base=LOCAL, json={
+            "status": "SUCCESS", "clone_ticket": "9" + pos, "account_id": ACCT,
+            "volume": 0.5, "profit": net, "swap": 0.0, "commission": 0.0,
+            "close_price": 1.0901, "message": "Closed position"})
+
+    def test_realised_trades_build_a_track_record(self):
+        self._closed_trade("6101", 180.0)
+        self._closed_trade("6102", -90.0)
+        self._closed_trade("6103", 60.0)
+
+        perf = self.c.get("/performance", environ_base=LOCAL).get_json()
+        alltime = perf["periods"]["all"]
+        self.assertEqual(alltime["trades"], 3)
+        self.assertAlmostEqual(alltime["net"], 150.0)
+        self.assertEqual(alltime["wins"], 2)
+        self.assertAlmostEqual(alltime["win_rate"], 66.7)
+        self.assertAlmostEqual(alltime["profit_factor"], round(240/90, 2))
+        self.assertAlmostEqual(alltime["expectancy"], 50.0)
+        self.assertEqual(alltime["best"], 180.0)
+        self.assertEqual(alltime["worst"], -90.0)
+        self.assertEqual(perf["accounts"][ACCT]["trades"], 3)
+        self.assertEqual(perf["curve"]["points"][-1]["cum"], 150.0)
+
+    def test_profit_factor_is_none_without_a_loss(self):
+        self._closed_trade("6201", 120.0)
+        alltime = self.c.get("/performance", environ_base=LOCAL).get_json()["periods"]["all"]
+        self.assertIsNone(alltime["profit_factor"])   # not an infinity dressed as a number
+
+    def test_a_close_reported_twice_is_counted_once(self):
+        self._closed_trade("6301", 75.0)
+        with database.get_db() as conn:
+            cmd_id = conn.execute(
+                "SELECT id FROM commands WHERE command_type='CLOSE' ORDER BY id DESC"
+            ).fetchone()["id"]
+        self.c.post(f"/commands/{cmd_id}/result", environ_base=LOCAL, json={
+            "status": "SUCCESS", "clone_ticket": "96301", "account_id": ACCT,
+            "volume": 0.5, "profit": 75.0, "message": "Closed position"})
+        self.assertEqual(
+            self.c.get("/performance", environ_base=LOCAL).get_json()["periods"]["all"]["trades"], 1)
+
+    def test_csv_export_downloads_the_trades(self):
+        self._closed_trade("6401", 42.5)
+        r = self.c.get("/export/trades.csv?period=all", environ_base=LOCAL)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("attachment", r.headers["Content-Disposition"])
+        body = r.data.decode()
+        self.assertIn("closed_at,account_id,symbol", body)
+        self.assertIn("42.5", body)
+
+    def test_performance_rejects_an_unknown_account(self):
+        self.assertEqual(
+            self.c.get("/performance?account=nope", environ_base=LOCAL).status_code, 404)
+
     def test_dashboard_served(self):
         r = self.c.get("/", environ_base=LOCAL)
         self.assertEqual(r.status_code, 200)
         self.assertIn(b"Copy mode", r.data)
-        self.assertIn(b"Calendar", r.data)      # ticker
+        self.assertIn(b"Performance", r.data)   # profile drawer
 
 
 if __name__ == "__main__":

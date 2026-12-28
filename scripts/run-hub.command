@@ -1,12 +1,13 @@
 #!/bin/bash
 # Double-click this file (or run it) to start the Trade Replicator Hub.
 # Close the window, or press Ctrl+C, to stop it.
-cd "$(dirname "$0")" || exit 1
+# This script lives in scripts/, so the project root is one level up.
+cd "$(dirname "$0")/.." || exit 1
 
-# The Python environment deliberately lives OUTSIDE this folder: the project
-# sits in iCloud Drive (Desktop), and iCloud evicts files it thinks are idle —
-# which makes pip and python hang for minutes while files download again.
-VENV="${ILAN_VENV:-$HOME/.venvs/trade-replicator}"
+# The Python environment deliberately lives OUTSIDE the project: in a synced
+# folder (iCloud, OneDrive, Dropbox) files get evicted, and pip and python then
+# hang for minutes while thousands of small files download again.
+VENV="${HUB_VENV:-$HOME/.venvs/trade-replicator}"
 
 if [ ! -x "$VENV/bin/python" ]; then
   echo "Creating the Python environment in $VENV …"

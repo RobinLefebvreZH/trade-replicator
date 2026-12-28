@@ -16,9 +16,11 @@
 //| (most accurate — reacts to live exchange rates).                 |
 //+------------------------------------------------------------------+
 #property copyright "Trade Replicator"
-#property version   "1.40"
+#property version   "1.50"
 #property description "Clone account trade executor. Polls Hub for commands."
 #property strict
+
+#define EA_VERSION "1.50"
 
 #include <Trade\Trade.mqh>
 #include <Trade\PositionInfo.mqh>
@@ -41,6 +43,44 @@ input double InpMarginBuffer   = 0.90;   // Use at most this share of free margi
 //--- Globals
 CTrade g_trade;
 bool   g_initOk = false;
+
+//--- Realised result of the close this command performed, read back from the
+//    deal MT5 created. The Hub cannot derive profit, swap or commission on its
+//    own, and without them there is no track record to show.
+bool   g_haveDeal      = false;
+double g_dealProfit    = 0.0;
+double g_dealSwap      = 0.0;
+double g_dealCommission= 0.0;
+double g_dealClosePrice= 0.0;
+double g_dealVolume    = 0.0;
+
+void ResetDeal()
+{
+    g_haveDeal = false;
+    g_dealProfit = 0.0; g_dealSwap = 0.0; g_dealCommission = 0.0;
+    g_dealClosePrice = 0.0; g_dealVolume = 0.0;
+}
+
+//+------------------------------------------------------------------+
+//| Read the deal the last trade request produced                    |
+//+------------------------------------------------------------------+
+void CaptureDeal()
+{
+    ulong deal = g_trade.ResultDeal();
+    if(deal == 0) return;
+    if(!HistoryDealSelect(deal))
+    {
+        // The deal may not be in the local history cache yet.
+        HistorySelect(TimeCurrent() - 60, TimeCurrent() + 60);
+        if(!HistoryDealSelect(deal)) return;
+    }
+    g_dealProfit     = HistoryDealGetDouble(deal, DEAL_PROFIT);
+    g_dealSwap       = HistoryDealGetDouble(deal, DEAL_SWAP);
+    g_dealCommission = HistoryDealGetDouble(deal, DEAL_COMMISSION);
+    g_dealClosePrice = HistoryDealGetDouble(deal, DEAL_PRICE);
+    g_dealVolume     = HistoryDealGetDouble(deal, DEAL_VOLUME);
+    g_haveDeal       = true;
+}
 
 //+------------------------------------------------------------------+
 int OnInit()
@@ -80,7 +120,7 @@ int OnInit()
     EventSetMillisecondTimer(InpPollMs);
     g_initOk = true;
 
-    Print("ExecutorEA v1.40 started.",
+    Print("ExecutorEA v1.50 started.",
           " Account=", InpAccountID,
           " DryRun=", InpDryRun,
           " Hub=", InpHubBaseURL);
@@ -109,10 +149,14 @@ void PollHub()
     double balance = AccountInfoDouble(ACCOUNT_BALANCE);
     double equity  = AccountInfoDouble(ACCOUNT_EQUITY);
 
+    // dry_run travels with every check-in: an Executor that only logs looks
+    // exactly like one that trades, and the dashboard has to be able to say so.
     string body = StringFormat(
-        "{\"balance\":%.2f,\"equity\":%.2f,\"account_id\":\"%s\",\"currency\":\"%s\",\"login\":%I64d}",
+        "{\"balance\":%.2f,\"equity\":%.2f,\"account_id\":\"%s\",\"currency\":\"%s\","
+        "\"login\":%I64d,\"dry_run\":%s,\"ea_version\":\"%s\"}",
         balance, equity, InpAccountID,
-        AccountInfoString(ACCOUNT_CURRENCY), AccountInfoInteger(ACCOUNT_LOGIN)
+        AccountInfoString(ACCOUNT_CURRENCY), AccountInfoInteger(ACCOUNT_LOGIN),
+        InpDryRun ? "true" : "false", EA_VERSION
     );
 
     string url = InpHubBaseURL + "/commands/" + InpAccountID + "/pending";
@@ -212,6 +256,7 @@ void DispatchCommand(const string j)
               " riskAmt=", DoubleToString(riskAmount, 2),
               " slPips=", DoubleToString(slPips, 1));
 
+    ResetDeal();
     if(StringLen(symbol) > 0) SymbolSelect(symbol, true);   // tick data needs Market Watch
 
     // Live brokers refuse stops placed closer to price than their stops/freeze
@@ -416,7 +461,10 @@ bool DoClose(const string mainTicket, const string cloneTicket, string& msg)
 
     if(g_trade.PositionClose(ticket))
     {
-        msg = "Closed position " + IntegerToString(ticket);
+        CaptureDeal();
+        msg = "Closed position " + IntegerToString(ticket) +
+              (g_haveDeal ? " · net " + DoubleToString(g_dealProfit + g_dealSwap +
+                                                       g_dealCommission, 2) : "");
         return true;
     }
 
@@ -453,7 +501,12 @@ bool DoPartialClose(const string mainTicket, const string cloneTicket,
     {
         closeVol = posVol;
         if(InpDryRun) { msg = "DRY_RUN full close via partial"; return true; }
-        if(g_trade.PositionClose(ticket)) { msg = "Closed whole position (partial >= size)"; return true; }
+        if(g_trade.PositionClose(ticket))
+        {
+            CaptureDeal();
+            msg = "Closed whole position (partial >= size)";
+            return true;
+        }
         msg = "Close failed: " + IntegerToString(g_trade.ResultRetcode()) + " " + g_trade.ResultComment();
         return false;
     }
@@ -468,7 +521,10 @@ bool DoPartialClose(const string mainTicket, const string cloneTicket,
 
     if(g_trade.PositionClosePartial(ticket, closeVol))
     {
-        msg = "Partial close OK " + DoubleToString(closeVol, 2) + " lots";
+        CaptureDeal();
+        msg = "Partial close OK " + DoubleToString(closeVol, 2) + " lots" +
+              (g_haveDeal ? " · net " + DoubleToString(g_dealProfit + g_dealSwap +
+                                                       g_dealCommission, 2) : "");
         return true;
     }
 
@@ -800,10 +856,16 @@ void ReportResult(long cmdId, bool success,
     // executedVolume is what this account actually filled. The Hub cannot
     // derive it (clone sizes differ from the master's) and without it every
     // proportional partial close fails.
+    string realised = "";
+    if(g_haveDeal)
+        realised = StringFormat(
+            ",\"profit\":%.2f,\"swap\":%.2f,\"commission\":%.2f,\"close_price\":%.5f",
+            g_dealProfit, g_dealSwap, g_dealCommission, g_dealClosePrice);
+
     string payload = StringFormat(
         "{\"status\":\"%s\",\"clone_ticket\":\"%s\","
-        "\"account_id\":\"%s\",\"volume\":%.2f,\"message\":\"%s\"}",
-        statusStr, cloneTicket, InpAccountID, executedVolume, EscapeJson(msg)
+        "\"account_id\":\"%s\",\"volume\":%.2f%s,\"message\":\"%s\"}",
+        statusStr, cloneTicket, InpAccountID, executedVolume, realised, EscapeJson(msg)
     );
 
     char  post[];

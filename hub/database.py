@@ -130,6 +130,35 @@ def init_db():
             CREATE INDEX IF NOT EXISTS idx_equity_account_ts
                 ON equity_points(account_id, ts);
 
+            -- Realised results, one row per closing deal on a clone. Without
+            -- these the Hub knows what it told each account to do but nothing
+            -- about what it earned, so no track record can be shown.
+            CREATE TABLE IF NOT EXISTS trades (
+                id           INTEGER PRIMARY KEY AUTOINCREMENT,
+                account_id   TEXT NOT NULL,
+                command_id   INTEGER,
+                main_ticket  TEXT,
+                clone_ticket TEXT,
+                symbol       TEXT,
+                direction    TEXT,
+                volume       REAL,
+                opened_at    TEXT,
+                closed_at    TEXT DEFAULT (datetime('now')),
+                entry_price  REAL,
+                close_price  REAL,
+                profit       REAL DEFAULT 0,   -- gross, broker currency
+                swap         REAL DEFAULT 0,
+                commission   REAL DEFAULT 0,
+                net          REAL DEFAULT 0,   -- profit + swap + commission
+                risk_amount  REAL,             -- what the Hub intended to risk
+                currency     TEXT,
+                partial      INTEGER DEFAULT 0,
+                UNIQUE(command_id)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_trades_account_closed
+                ON trades(account_id, closed_at);
+
             CREATE TABLE IF NOT EXISTS daily_pnl (
                 id                INTEGER PRIMARY KEY AUTOINCREMENT,
                 account_id        TEXT NOT NULL,
@@ -193,6 +222,19 @@ def _migrate():
         }
         if "currency" not in st_cols:
             conn.execute("ALTER TABLE account_state ADD COLUMN currency TEXT")
+        # An Executor in dry run logs instead of trading, and looks exactly like
+        # a live one unless it says so. The dashboard must be able to show it.
+        if "dry_run" not in st_cols:
+            conn.execute("ALTER TABLE account_state ADD COLUMN dry_run INTEGER")
+        if "ea_version" not in st_cols:
+            conn.execute("ALTER TABLE account_state ADD COLUMN ea_version TEXT")
+
+        cmd_cols = {
+            r["name"] for r in conn.execute("PRAGMA table_info(commands)").fetchall()
+        }
+        # A failure stays pinned in the UI until a human has seen it.
+        if "acknowledged_at" not in cmd_cols:
+            conn.execute("ALTER TABLE commands ADD COLUMN acknowledged_at TEXT")
 
         if "main_volume" not in cols:
             conn.execute("ALTER TABLE clone_positions ADD COLUMN main_volume REAL")
@@ -350,15 +392,25 @@ def fetch_failed_commands(max_retries: int = 3) -> List[Dict[str, Any]]:
 # ---------------------------------------------------------------------------
 
 def upsert_account_state(account_id: str, balance: float, equity: float,
-                         currency: Optional[str] = None):
+                         currency: Optional[str] = None,
+                         dry_run: Optional[bool] = None,
+                         ea_version: Optional[str] = None):
     today = date.today().isoformat()
     with get_db() as conn:
-        if currency:
+        if currency or dry_run is not None or ea_version:
             conn.execute(
-                """INSERT INTO account_state (account_id, currency) VALUES (?,?)
-                   ON CONFLICT(account_id) DO UPDATE SET currency=excluded.currency""",
-                (account_id, currency),
+                "INSERT OR IGNORE INTO account_state (account_id) VALUES (?)",
+                (account_id,),
             )
+        if currency:
+            conn.execute("UPDATE account_state SET currency=? WHERE account_id=?",
+                         (currency, account_id))
+        if dry_run is not None:
+            conn.execute("UPDATE account_state SET dry_run=? WHERE account_id=?",
+                         (int(bool(dry_run)), account_id))
+        if ea_version:
+            conn.execute("UPDATE account_state SET ea_version=? WHERE account_id=?",
+                         (ea_version, account_id))
         conn.execute(
             """INSERT INTO account_state (account_id, balance, equity, last_seen)
                VALUES (?,?,?,datetime('now'))
@@ -825,3 +877,160 @@ def purge_old_equity_points(days: int = 30):
     with get_db() as conn:
         conn.execute("DELETE FROM equity_points WHERE ts < datetime('now', ?)",
                      (f"-{int(days)} days",))
+
+
+# ---------------------------------------------------------------------------
+# Views the dashboard builds on
+# ---------------------------------------------------------------------------
+
+def get_open_clone_positions_all() -> List[Dict[str, Any]]:
+    with get_db() as conn:
+        rows = conn.execute(
+            "SELECT * FROM clone_positions WHERE status='OPEN' ORDER BY id ASC"
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def get_activity(limit: int = 40) -> List[Dict[str, Any]]:
+    """Signals with the commands they produced, newest first.
+
+    The dashboard shows one timeline rather than two tables: a signal and the
+    commands it fanned out to are one causal chain, and correlating them by
+    timestamp across two tables was left to the reader.
+    """
+    with get_db() as conn:
+        signals = [dict(r) for r in conn.execute(
+            """SELECT * FROM signals
+               WHERE event_type NOT LIKE 'RECONCILE%'
+               ORDER BY id DESC LIMIT ?""", (limit,)).fetchall()]
+        ids = [s["id"] for s in signals]
+        by_signal: Dict[Any, List[Dict[str, Any]]] = {}
+        if ids:
+            marks = ",".join("?" * len(ids))
+            for r in conn.execute(
+                f"SELECT * FROM commands WHERE signal_id IN ({marks}) ORDER BY id ASC",
+                ids,
+            ).fetchall():
+                by_signal.setdefault(r["signal_id"], []).append(dict(r))
+        # Commands with no signal behind them (the news guard raises these).
+        standalone = [dict(r) for r in conn.execute(
+            """SELECT * FROM commands WHERE signal_id IS NULL
+               ORDER BY id DESC LIMIT ?""", (limit,)).fetchall()]
+    for sig in signals:
+        sig["commands"] = by_signal.get(sig["id"], [])
+    return signals + [{"id": None, "event_type": "HUB", "received_at": c["created_at"],
+                       "symbol": "", "commands": [c]} for c in standalone]
+
+
+def get_unacknowledged_failures(limit: int = 50) -> List[Dict[str, Any]]:
+    with get_db() as conn:
+        rows = conn.execute(
+            """SELECT * FROM commands
+               WHERE status='FAILED' AND acknowledged_at IS NULL
+               ORDER BY id DESC LIMIT ?""", (limit,)).fetchall()
+        return [dict(r) for r in rows]
+
+
+def acknowledge_command(cmd_id: int) -> bool:
+    with get_db() as conn:
+        cur = conn.execute(
+            """UPDATE commands SET acknowledged_at=datetime('now')
+               WHERE id=? AND acknowledged_at IS NULL""", (cmd_id,))
+        return cur.rowcount > 0
+
+
+def acknowledge_all_failures() -> int:
+    with get_db() as conn:
+        cur = conn.execute(
+            """UPDATE commands SET acknowledged_at=datetime('now')
+               WHERE status='FAILED' AND acknowledged_at IS NULL""")
+        return cur.rowcount
+
+
+# ---------------------------------------------------------------------------
+# Realised trades and the track record built from them
+# ---------------------------------------------------------------------------
+
+def record_trade(account_id: str, command_id: Optional[int], payload: Dict[str, Any],
+                 result: Dict[str, Any], partial: bool = False) -> Optional[int]:
+    """Store the realised result of a close reported by an Executor."""
+    profit     = float(result.get("profit") or 0.0)
+    swap       = float(result.get("swap") or 0.0)
+    commission = float(result.get("commission") or 0.0)
+    pos = get_clone_position(account_id, str(payload.get("main_ticket") or "")) or {}
+    state = get_account_state(account_id) or {}
+    with get_db() as conn:
+        try:
+            cur = conn.execute(
+                """INSERT INTO trades
+                   (account_id, command_id, main_ticket, clone_ticket, symbol,
+                    direction, volume, opened_at, entry_price, close_price,
+                    profit, swap, commission, net, risk_amount, currency, partial)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (account_id, command_id, str(payload.get("main_ticket") or ""),
+                 str(payload.get("clone_ticket") or pos.get("clone_ticket") or ""),
+                 payload.get("symbol") or pos.get("symbol"),
+                 pos.get("direction"),
+                 float(result.get("volume") or pos.get("volume") or 0.0),
+                 pos.get("opened_at"),
+                 pos.get("entry_price"),
+                 float(result.get("close_price") or 0.0) or None,
+                 profit, swap, commission, round(profit + swap + commission, 2),
+                 payload.get("risk_amount"), state.get("currency"), int(partial)),
+            )
+            return cur.lastrowid
+        except sqlite3.IntegrityError:
+            return None            # same command reported twice
+
+
+_PERIODS = {
+    "today": "start of day", "7d": "-7 days", "30d": "-30 days",
+    "90d": "-90 days", "ytd": "start of year", "all": None,
+}
+
+
+def _period_clause(period: str) -> str:
+    spec = _PERIODS.get(period, None)
+    if spec is None:
+        return "1=1"
+    if spec.startswith("start of"):
+        return f"closed_at >= date('now', '{spec}')"
+    return f"closed_at >= datetime('now', '{spec}')"
+
+
+def get_trades(account_id: Optional[str] = None, period: str = "all",
+               limit: int = 5000) -> List[Dict[str, Any]]:
+    where = [_period_clause(period)]
+    args: List[Any] = []
+    if account_id:
+        where.append("account_id = ?")
+        args.append(account_id)
+    with get_db() as conn:
+        rows = conn.execute(
+            f"""SELECT * FROM trades WHERE {' AND '.join(where)}
+                ORDER BY closed_at DESC, id DESC LIMIT ?""",
+            (*args, limit),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def get_daily_net(account_id: Optional[str] = None,
+                  days: int = 400) -> List[Dict[str, Any]]:
+    """Realised net per calendar day — the basis for the equity-style curve."""
+    where = ["closed_at >= date('now', ?)"]
+    args: List[Any] = [f"-{int(days)} days"]
+    if account_id:
+        where.append("account_id = ?")
+        args.append(account_id)
+    with get_db() as conn:
+        rows = conn.execute(
+            f"""SELECT date(closed_at) AS day, SUM(net) AS net, COUNT(*) AS trades
+                FROM trades WHERE {' AND '.join(where)}
+                GROUP BY day ORDER BY day ASC""", args).fetchall()
+        return [dict(r) for r in rows]
+
+
+def get_account_currencies() -> Dict[str, str]:
+    with get_db() as conn:
+        return {r["account_id"]: (r["currency"] or "")
+                for r in conn.execute("SELECT account_id, currency FROM account_state")}

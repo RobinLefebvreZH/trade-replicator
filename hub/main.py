@@ -14,15 +14,19 @@ GET  /news/status                    ← current news guard state
 Run:  python -m hub.main
 """
 
+import csv
+import io
 import json
 import logging
 import os
 import sqlite3
 import threading
 import time
+from datetime import datetime
 from pathlib import Path
+from typing import Optional
 
-from flask import Flask, jsonify, request
+from flask import Flask, Response, jsonify, request
 
 from . import alerting, database, news_guard, reconciler
 from .adapters import matchtrade_adapter, mt5_adapter
@@ -531,8 +535,12 @@ def get_pending_commands(account_id: str):
         return jsonify([]), 200
 
     if balance is not None and equity is not None:
-        database.upsert_account_state(account_id, float(balance), float(equity),
-                                      body.get("currency"))
+        database.upsert_account_state(
+            account_id, float(balance), float(equity),
+            body.get("currency"),
+            dry_run=body.get("dry_run"),
+            ea_version=body.get("ea_version"),
+        )
         database.record_equity_point(account_id, float(balance), float(equity))
 
     if database.is_circuit_broken(account_id):
@@ -626,10 +634,13 @@ def command_result(cmd_id: int):
                     elif cmd_row["command_type"] == "PARTIAL_CLOSE" and main_ticket:
                         closed = filled_volume or payload.get("close_volume") or 0
                         if closed:
+                            database.record_trade(account_id, cmd_id, payload, body,
+                                                  partial=True)
                             database.reduce_clone_volume(
                                 account_id, main_ticket, float(closed)
                             )
                     elif cmd_row["command_type"] == "CLOSE" and main_ticket:
+                        database.record_trade(account_id, cmd_id, payload, body)
                         database.close_clone_position(account_id, main_ticket)
                     elif cmd_row["command_type"] == "MODIFY_SLTP" and main_ticket:
                         # Keep clone_positions SL/TP current so news guard sees live values
@@ -692,6 +703,12 @@ def status():
             "daily_loss_limit_pct": a.daily_loss_limit_pct,
             "balance":        state.get("balance"),
             "currency":       state.get("currency"),
+            "dry_run":        (None if state.get("dry_run") is None
+                               else bool(state.get("dry_run"))),
+            "ea_version":     state.get("ea_version"),
+            "equity_open":    (None if state.get("equity") is None
+                               or state.get("balance") is None
+                               else round(state["equity"] - state["balance"], 2)),
             "equity":         state.get("equity"),
             "last_seen":      state.get("last_seen"),
             "circuit_broken": bool(state.get("circuit_broken")),
@@ -745,6 +762,220 @@ def reset_circuit(account_id: str):
     database.set_circuit_broken(account_id, False, "")
     log.info("Circuit breaker reset for %s via dashboard", account_id)
     return jsonify({"ok": True}), 200
+
+
+def _summarise(trades: list) -> dict:
+    """Headline numbers for a set of realised trades."""
+    nets = [t["net"] or 0.0 for t in trades]
+    wins = [v for v in nets if v > 0]
+    losses = [v for v in nets if v < 0]
+    gross_win, gross_loss = sum(wins), abs(sum(losses))
+    rs = [(t["net"] or 0.0) / t["risk_amount"]
+          for t in trades if t.get("risk_amount")]
+    return {
+        "trades":       len(trades),
+        "net":          round(sum(nets), 2),
+        "gross_profit": round(gross_win, 2),
+        "gross_loss":   round(gross_loss, 2),
+        "wins":         len(wins),
+        "losses":       len(losses),
+        "win_rate":     round(100 * len(wins) / len(trades), 1) if trades else None,
+        # Profit factor is undefined with no losing trade; say so rather than
+        # printing an infinity that looks like a number.
+        "profit_factor": round(gross_win / gross_loss, 2) if gross_loss else None,
+        "avg_win":      round(gross_win / len(wins), 2) if wins else None,
+        "avg_loss":     round(-gross_loss / len(losses), 2) if losses else None,
+        "expectancy":   round(sum(nets) / len(trades), 2) if trades else None,
+        "best":         round(max(nets), 2) if nets else None,
+        "worst":        round(min(nets), 2) if nets else None,
+        "avg_r":        round(sum(rs) / len(rs), 2) if rs else None,
+        "total_r":      round(sum(rs), 2) if rs else None,
+    }
+
+
+def _curve_and_drawdown(daily: list) -> dict:
+    """Cumulative realised P&L and the deepest fall from a peak."""
+    cum, peak, dd = 0.0, 0.0, 0.0
+    points = []
+    for row in daily:
+        cum += row["net"] or 0.0
+        peak = max(peak, cum)
+        dd = min(dd, cum - peak)
+        points.append({"day": row["day"], "cum": round(cum, 2),
+                       "net": round(row["net"] or 0.0, 2), "trades": row["trades"]})
+    return {"points": points, "max_drawdown": round(dd, 2)}
+
+
+@app.route("/performance", methods=["GET"])
+def performance():
+    """The track record: realised results by period, account and month."""
+    account = request.args.get("account") or None
+    if account and not get_account(account):
+        return jsonify({"error": f"Unknown account: {account}"}), 404
+
+    all_trades = database.get_trades(account, "all")
+    periods = {p: _summarise(database.get_trades(account, p))
+               for p in ("today", "7d", "30d", "90d", "ytd", "all")}
+
+    by_account: dict = {}
+    for t in all_trades:
+        by_account.setdefault(t["account_id"], []).append(t)
+    accounts = {aid: _summarise(ts) for aid, ts in by_account.items()}
+
+    by_month: dict = {}
+    for t in all_trades:
+        key = str(t["closed_at"])[:7]
+        by_month.setdefault(key, []).append(t)
+    months = [{"month": m, **_summarise(ts)} for m, ts in sorted(by_month.items())]
+
+    # Percentages need a base. Use each account's starting balance for today,
+    # which the Executor reports, rather than inventing one.
+    bases = {}
+    for aid in (by_account or {account: []} if account else by_account):
+        state = database.get_account_state(aid) or {}
+        bases[aid] = state.get("balance")
+
+    return jsonify({
+        "account":   account,
+        "periods":   periods,
+        "accounts":  accounts,
+        "months":    months,
+        "curve":     _curve_and_drawdown(database.get_daily_net(account)),
+        "balances":  bases,
+        "currencies": database.get_account_currencies(),
+        "generated_at": datetime.utcnow().isoformat(timespec="seconds") + "Z",
+    }), 200
+
+
+@app.route("/export/trades.csv", methods=["GET"])
+def export_trades():
+    account = request.args.get("account") or None
+    period = request.args.get("period", "all")
+    rows = database.get_trades(account, period)
+    cols = ["closed_at", "account_id", "symbol", "direction", "volume",
+            "opened_at", "entry_price", "close_price", "profit", "swap",
+            "commission", "net", "risk_amount", "currency", "main_ticket",
+            "clone_ticket", "partial"]
+    out = io.StringIO()
+    writer = csv.DictWriter(out, fieldnames=cols, extrasaction="ignore")
+    writer.writeheader()
+    for r in rows:
+        writer.writerow(r)
+    stamp = datetime.utcnow().strftime("%Y%m%d")
+    name = f"trades-{account or 'all'}-{period}-{stamp}.csv"
+    return Response(out.getvalue(), mimetype="text/csv",
+                    headers={"Content-Disposition": f'attachment; filename="{name}"'})
+
+
+@app.route("/export/performance.json", methods=["GET"])
+def export_performance():
+    data = performance()[0].get_json()
+    stamp = datetime.utcnow().strftime("%Y%m%d")
+    name = f"performance-{data.get('account') or 'all'}-{stamp}.json"
+    return Response(json.dumps(data, indent=2), mimetype="application/json",
+                    headers={"Content-Disposition": f'attachment; filename="{name}"'})
+
+
+@app.route("/positions", methods=["GET"])
+def positions():
+    """What is mirrored right now: each main position with its copies.
+
+    This is the system's state. The signal and command feeds are only its
+    history, and until now the dashboard showed nothing else.
+    """
+    with _reconcile_lock:
+        main = {k: dict(v) for k, v in _main_positions.items()}
+
+    accounts = [a for a in get_all_accounts() if a.enabled]
+    account_ids = [a.id for a in accounts]
+
+    by_main: dict = {}
+    for row in database.get_open_clone_positions_all():
+        if row["account_id"] not in account_ids:
+            continue
+        # A row exists from the moment the command is queued; it is only a
+        # real position once the Executor has reported a fill.
+        filled = bool(row["clone_ticket"]) and (row["volume"] or 0) > 0
+        by_main.setdefault(str(row["main_ticket"]), []).append({
+            "account_id":   row["account_id"],
+            "clone_ticket": row["clone_ticket"],
+            "direction":    row["direction"],
+            "volume":       row["volume"],
+            "sl":           row["sl"],
+            "tp":           row["tp"],
+            "opened_at":    row["opened_at"],
+            "state":        "open" if filled else "pending",
+        })
+
+    rows = []
+    for ticket, m in main.items():
+        copies = by_main.pop(ticket, [])
+        covered = {c["account_id"] for c in copies}
+        rows.append({
+            "main_ticket": ticket,
+            "symbol":      m.get("symbol"),
+            "direction":   m.get("direction"),
+            "volume":      m.get("volume"),
+            "copies":      copies,
+            # An enabled account with no copy of an open main trade is drift —
+            # unless the Executor simply has not filled it yet.
+            "missing":     sorted(a for a in account_ids if a not in covered),
+        })
+    rows.sort(key=lambda r: str(r["main_ticket"]))
+
+    # Clone positions with no master behind them any more.
+    orphans = [{"main_ticket": t, "copies": c} for t, c in sorted(by_main.items())]
+
+    return jsonify({
+        "have_snapshot": _have_snapshot.is_set(),
+        "positions":     rows,
+        "orphans":       orphans,
+    }), 200
+
+
+@app.route("/activity", methods=["GET"])
+def activity():
+    """Signals with their commands, plus how long each copy took."""
+    try:
+        limit = min(int(request.args.get("limit", 30)), 200)
+    except ValueError:
+        limit = 30
+    items = database.get_activity(limit)
+    for item in items:
+        for cmd in item["commands"]:
+            cmd["latency_s"] = _latency_seconds(item.get("received_at"),
+                                                cmd.get("completed_at"))
+            try:
+                cmd["payload"] = json.loads(cmd.get("payload") or "{}")
+            except (TypeError, json.JSONDecodeError):
+                cmd["payload"] = {}
+    return jsonify({
+        "items": items,
+        "unacknowledged": database.get_unacknowledged_failures(),
+    }), 200
+
+
+def _latency_seconds(start: Optional[str], end: Optional[str]) -> Optional[float]:
+    """Seconds between a signal arriving and a clone confirming execution."""
+    if not start or not end:
+        return None
+    try:
+        t0 = datetime.strptime(start, "%Y-%m-%d %H:%M:%S")
+        t1 = datetime.strptime(end, "%Y-%m-%d %H:%M:%S")
+    except (ValueError, TypeError):
+        return None
+    delta = (t1 - t0).total_seconds()
+    return round(delta, 1) if 0 <= delta < 86400 else None
+
+
+@app.route("/commands/<int:cmd_id>/ack", methods=["POST"])
+def acknowledge(cmd_id: int):
+    return jsonify({"ok": database.acknowledge_command(cmd_id)}), 200
+
+
+@app.route("/commands/ack-all", methods=["POST"])
+def acknowledge_all():
+    return jsonify({"ok": True, "cleared": database.acknowledge_all_failures()}), 200
 
 
 @app.route("/history/<account_id>", methods=["GET"])
