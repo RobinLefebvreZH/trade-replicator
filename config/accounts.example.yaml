@@ -1,0 +1,58 @@
+# Account configuration for Trade Replicator Hub
+# ---------------------------------------------------------------------------
+# All monetary values are in the account's base currency (typically USD).
+# risk_pct: percentage of current balance to risk per trade
+# daily_loss_limit_pct: circuit breaker — disables account for the rest of the
+#   day if daily floating loss exceeds this % of starting balance
+# symbol_suffix / symbol_prefix / symbol_mappings: applied to remap main-account
+#   symbols to this broker's naming (e.g. "EURUSD" → "EURUSD.a")
+# ---------------------------------------------------------------------------
+
+accounts:
+
+  # ------------------------------------------------------------------
+  # One entry per CLONE account. The MAIN account is NOT listed here:
+  # it runs WatcherEA and nothing is ever copied to it. Name the main
+  # account's login in .env as MAIN_ACCOUNT_LOGIN instead.
+  #
+  # Copy this file to config/accounts.yaml and put your own values in.
+  # ------------------------------------------------------------------
+  clone_01:
+    platform: MT5
+    login: 00000000          # ExecutorEA refuses to act on any other login
+    enabled: true
+    inverse: false           # true = take the opposite side of every main trade
+    risk_pct: 0.5            # percent of THIS account's balance per trade
+    max_lot: 5.0
+    min_lot: 0.01
+    lot_step: 0.01
+    daily_loss_limit_pct: 4.0
+    symbol_suffix: ""        # e.g. ".a" or "m" if this broker renames symbols
+    symbol_prefix: ""
+    symbol_mappings: {}      # e.g. { USDCAD: "USDCAD.a" }
+
+  # A second clone: same trades, opposite side, its own risk and limits.
+  # clone_02:
+  #   platform: MT5
+  #   login: 00000000
+  #   enabled: false
+  #   inverse: true
+  #   risk_pct: 0.25
+  #   max_lot: 2.0
+  #   min_lot: 0.01
+  #   lot_step: 0.01
+  #   daily_loss_limit_pct: 3.0
+
+  # MatchTrader account (stub — needs broker API docs and credentials)
+  # mt_funded_01:
+  #   platform: MATCHTRADE
+  #   enabled: false
+  #   risk_pct: 1.0
+  #   max_lot: 5.0
+  #   min_lot: 0.01
+  #   lot_step: 0.01
+  #   daily_loss_limit_pct: 5.0
+  #   credentials:
+  #     api_key: "YOUR_KEY_HERE"
+  #     api_secret: "YOUR_SECRET_HERE"
+  #     base_url: "https://api.broker.example/v1"

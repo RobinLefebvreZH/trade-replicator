@@ -1,0 +1,134 @@
+# Instrument configuration for Trade Replicator Hub
+# ---------------------------------------------------------------------------
+# pip_size:
+#   The monetary value of 1 pip movement (not 1 point).
+#   For 5-digit brokers: EURUSD pip = 0.00010 (4th decimal)
+#                        USDJPY pip = 0.010   (2nd decimal)
+#
+# pip_value_per_lot_usd:
+#   Approximate value in USD of 1 pip for 1 standard lot.
+#   Used ONLY for MatchTrader lot sizing (MT5 Executor uses live MT5 APIs).
+#   Update manually when rates drift significantly (±10%).
+#   Formula reference:
+#     USD-quote pairs (EURUSD, GBPUSD, AUDUSD, NZDUSD): ~$10/lot
+#     USD-base pairs (USDJPY, USDCAD, USDCHF): ~$10 / current quote rate
+#     Cross pairs (EURJPY, GBPCAD, etc.): more complex — use approximate value
+#
+# fallback_sl_pips:
+#   SL distance used when the main trade has no stop-loss set.
+#   The Hub logs a "FALLBACK-SIZED" warning for these trades.
+#   Review and adjust these to match typical SL distances for each pair.
+#   CHOICE OF METHOD (trader to confirm): pip-based defaults are used here.
+#   ATR-based fallback requires live price feed and is not yet implemented.
+#
+# digits:
+#   Decimal places used to display prices (informational).
+# ---------------------------------------------------------------------------
+
+instruments:
+
+  # --- USD as quote currency (pip value ~constant in USD) ---
+  EURUSD:
+    pip_size: 0.00010
+    pip_value_per_lot_usd: 10.0
+    fallback_sl_pips: 30
+    digits: 5
+
+  GBPUSD:
+    pip_size: 0.00010
+    pip_value_per_lot_usd: 10.0
+    fallback_sl_pips: 35
+    digits: 5
+
+  AUDUSD:
+    pip_size: 0.00010
+    pip_value_per_lot_usd: 10.0
+    fallback_sl_pips: 30
+    digits: 5
+
+  NZDUSD:
+    pip_size: 0.00010
+    pip_value_per_lot_usd: 10.0
+    fallback_sl_pips: 30
+    digits: 5
+
+  # --- USD as base currency (pip value varies with quote rate) ---
+  USDJPY:
+    pip_size: 0.010
+    pip_value_per_lot_usd: 6.8       # ≈ $10 / ~147 (update as rate moves)
+    fallback_sl_pips: 40
+    digits: 3
+
+  USDCAD:
+    pip_size: 0.00010
+    pip_value_per_lot_usd: 7.2       # ≈ $10 / ~1.39 (update as rate moves)
+    fallback_sl_pips: 30
+    digits: 5
+
+  USDCHF:
+    pip_size: 0.00010
+    pip_value_per_lot_usd: 10.8      # ≈ $10 / ~0.93 (update as rate moves)
+    fallback_sl_pips: 30
+    digits: 5
+
+  # --- Crosses (approximate USD pip values) ---
+  EURJPY:
+    pip_size: 0.010
+    pip_value_per_lot_usd: 6.8
+    fallback_sl_pips: 45
+    digits: 3
+
+  GBPJPY:
+    pip_size: 0.010
+    pip_value_per_lot_usd: 6.8
+    fallback_sl_pips: 50
+    digits: 3
+
+  EURCHF:
+    pip_size: 0.00010
+    pip_value_per_lot_usd: 10.8
+    fallback_sl_pips: 30
+    digits: 5
+
+  GBPCAD:
+    pip_size: 0.00010
+    pip_value_per_lot_usd: 7.2
+    fallback_sl_pips: 40
+    digits: 5
+
+  CADCHF:
+    pip_size: 0.00010
+    pip_value_per_lot_usd: 10.8
+    fallback_sl_pips: 30
+    digits: 5
+
+  CADJPY:
+    pip_size: 0.010
+    pip_value_per_lot_usd: 6.8
+    fallback_sl_pips: 40
+    digits: 3
+
+  CHFJPY:
+    pip_size: 0.010
+    pip_value_per_lot_usd: 6.8
+    fallback_sl_pips: 40
+    digits: 3
+
+  EURCAD:
+    pip_size: 0.00010
+    pip_value_per_lot_usd: 7.2
+    fallback_sl_pips: 35
+    digits: 5
+
+  GBPCHF:
+    pip_size: 0.00010
+    pip_value_per_lot_usd: 10.8
+    fallback_sl_pips: 40
+    digits: 5
+
+  # --- Default fallback (used when symbol not found above) ---
+  DEFAULT:
+    pip_size: 0.00010
+    pip_value_per_lot_usd: 10.0
+    fallback_sl_pips: 30
+    digits: 5

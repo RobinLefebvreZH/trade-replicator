@@ -1,0 +1,558 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Trade Replicator</title>
+<style>
+  :root{
+    --ink:#111;
+    --mid:#555;
+    --quiet:#8a8a8a;
+    --line:#e4e4e4;
+    --pos:#146b3a;
+    --neg:#9b1c1c;
+    --warn:#7a5d10;
+  }
+  *{margin:0;padding:0;box-sizing:border-box}
+  html,body{height:100%}
+  body{
+    background:#fff;
+    color:var(--ink);
+    font-family:"Helvetica Neue",Helvetica,Arial,sans-serif;
+    font-size:12px;
+    line-height:1.6;
+    letter-spacing:.04em;
+    -webkit-font-smoothing:antialiased;
+    display:flex;
+    flex-direction:column;
+    padding-bottom:34px;              /* ticker */
+  }
+  a{color:var(--ink);text-decoration:none;border-bottom:1px solid transparent}
+  a:hover{border-bottom:1px solid var(--ink)}
+  .lbl{
+    font-size:10px;font-weight:400;text-transform:uppercase;
+    letter-spacing:.22em;color:var(--quiet);
+  }
+  .num{font-variant-numeric:tabular-nums}
+  .pos{color:var(--pos)}
+  .neg{color:var(--neg)}
+
+  /* ── header ─────────────────────────────────────────────── */
+  header{
+    display:flex;justify-content:space-between;align-items:baseline;
+    padding:28px 32px 20px;flex:none;
+  }
+  .name{letter-spacing:.18em;text-transform:uppercase;font-size:11px}
+  .hgroup{display:flex;align-items:baseline;gap:22px;font-size:11px;color:var(--quiet)}
+  .state{color:var(--ink)}
+  .state.off{color:var(--neg)}
+  button{
+    font:inherit;letter-spacing:.14em;text-transform:uppercase;font-size:9px;
+    background:none;border:none;border-bottom:1px solid var(--line);
+    color:var(--quiet);padding:0 0 1px;cursor:pointer;
+  }
+  button:hover{color:var(--ink);border-bottom-color:var(--ink)}
+  button.danger:hover{color:var(--neg);border-bottom-color:var(--neg)}
+
+  main{padding:0 32px 40px;max-width:1180px;width:100%}
+  section{margin-bottom:46px}
+  section > .lbl{margin-bottom:18px;display:block}
+
+  /* ── banner ─────────────────────────────────────────────── */
+  .banner{
+    display:none;border-top:1px solid var(--warn);border-bottom:1px solid var(--warn);
+    padding:9px 0;margin-bottom:34px;color:var(--warn);font-size:11px;
+  }
+  .banner.on{display:block}
+
+  /* ── stat tiles ─────────────────────────────────────────── */
+  .tiles{display:grid;grid-template-columns:repeat(4,1fr);gap:1px;background:var(--line);
+         border-top:1px solid var(--line);border-bottom:1px solid var(--line)}
+  .tile{background:#fff;padding:18px 20px 20px}
+  .tile .lbl{display:block;margin-bottom:8px}
+  .tile .v{font-size:23px;line-height:1.1;letter-spacing:.01em}
+  .tile .s{color:var(--quiet);font-size:11px;margin-top:5px}
+
+  /* ── chart ──────────────────────────────────────────────── */
+  .chart-head{display:flex;justify-content:space-between;align-items:baseline;margin-bottom:14px}
+  .ranges{display:flex;gap:14px}
+  .ranges button.on{color:var(--ink);border-bottom-color:var(--ink)}
+  figure{position:relative}
+  svg{display:block;width:100%;height:190px;overflow:visible}
+  .axis{fill:var(--quiet);font-size:10px;letter-spacing:.06em}
+  .grid{stroke:var(--line);stroke-width:1}
+  .line{fill:none;stroke:var(--ink);stroke-width:1.5;stroke-linejoin:round;stroke-linecap:round}
+  .base{stroke:var(--quiet);stroke-width:1;stroke-dasharray:2 3}
+  .cross{stroke:var(--quiet);stroke-width:1}
+  .dot{fill:#fff;stroke:var(--ink);stroke-width:1.5}
+  .tip{
+    position:absolute;pointer-events:none;background:#fff;border:1px solid var(--ink);
+    padding:6px 9px;font-size:11px;white-space:nowrap;display:none;
+  }
+  .tip .t{color:var(--quiet);display:block;font-size:10px;letter-spacing:.08em}
+  .empty{color:var(--quiet);padding:26px 0;font-size:11px}
+
+  /* ── tables ─────────────────────────────────────────────── */
+  .tw{overflow-x:auto;max-width:100%}
+  table{width:100%;border-collapse:collapse;min-width:540px}
+  th{
+    text-align:left;font-weight:400;font-size:10px;text-transform:uppercase;
+    letter-spacing:.14em;color:var(--quiet);padding:0 12px 8px 0;
+    border-bottom:1px solid var(--line);white-space:nowrap;
+  }
+  td{padding:10px 12px 10px 0;border-bottom:1px solid var(--line);vertical-align:middle}
+  tbody tr:last-child td{border-bottom:none}
+  td.r,th.r{text-align:right;padding-right:28px}
+  td.r:last-child,th.r:last-child{padding-right:0}
+  th:first-child,td:first-child{padding-right:20px}
+  .mono{font-variant-numeric:tabular-nums;color:var(--mid);white-space:nowrap}
+  td.r{white-space:nowrap}
+  .tag{font-size:10px;text-transform:uppercase;letter-spacing:.12em;color:var(--mid)}
+  .tag.ok{color:var(--pos)} .tag.bad{color:var(--neg)} .tag.wait{color:var(--quiet)}
+  .trunc{max-width:340px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+         display:inline-block;vertical-align:bottom}
+
+  /* switch: a hairline square, no chrome */
+  .sw{display:inline-flex;align-items:center;gap:8px;cursor:pointer;user-select:none}
+  .sw input{position:absolute;opacity:0;width:0;height:0}
+  .sw .box{width:26px;height:13px;border:1px solid var(--quiet);position:relative;flex:none}
+  .sw .box::after{content:"";position:absolute;top:1px;left:1px;width:9px;height:9px;
+                  background:var(--quiet);transition:transform .12s ease,background .12s ease}
+  .sw input:checked + .box{border-color:var(--ink)}
+  .sw input:checked + .box::after{transform:translateX(13px);background:var(--ink)}
+  .sw input:focus-visible + .box{outline:1px solid var(--ink);outline-offset:2px}
+  .sw .txt{font-size:10px;text-transform:uppercase;letter-spacing:.12em;color:var(--quiet)}
+  .sw input:checked ~ .txt{color:var(--ink)}
+  input.risk{
+    font:inherit;letter-spacing:.04em;width:54px;border:none;border-bottom:1px solid var(--line);
+    background:none;color:var(--ink);padding:2px 0;font-variant-numeric:tabular-nums;
+  }
+  input.risk:hover,input.risk:focus{border-bottom-color:var(--ink);outline:none}
+  .pct{color:var(--quiet);margin-left:3px}
+
+  .cols{display:grid;grid-template-columns:1fr 1fr;gap:46px}
+  .cols > section{min-width:0}
+  main{min-width:0}
+  section{min-width:0}
+  @media (max-width:900px){
+    .cols{grid-template-columns:1fr;gap:40px}
+    .tiles{grid-template-columns:repeat(2,1fr)}
+    header{padding:20px 18px 16px;flex-wrap:wrap;gap:10px}
+    main{padding:0 18px 32px}
+  }
+
+  /* ── ticker ─────────────────────────────────────────────── */
+  .ticker{
+    position:fixed;left:0;right:0;bottom:0;height:34px;background:#fff;
+    border-top:1px solid var(--line);display:flex;align-items:center;overflow:hidden;
+  }
+  .ticker .cap{
+    flex:none;padding:0 16px;height:100%;display:flex;align-items:center;
+    border-right:1px solid var(--line);font-size:9px;text-transform:uppercase;
+    letter-spacing:.2em;color:var(--quiet);background:#fff;z-index:1;
+  }
+  .track{display:flex;white-space:nowrap;will-change:transform;animation:slide 90s linear infinite}
+  .ticker:hover .track{animation-play-state:paused}
+  @keyframes slide{from{transform:translateX(0)}to{transform:translateX(-50%)}}
+  .track > .ev:first-child{padding-left:28px}
+  .ev{display:inline-flex;align-items:center;gap:8px;padding:0 20px;font-size:11px;color:var(--mid)}
+  .ev .when{color:var(--ink);font-variant-numeric:tabular-nums}
+  .ev .cur{font-size:10px;letter-spacing:.14em;color:var(--ink)}
+  .ev .imp{width:5px;height:5px;flex:none;background:var(--quiet);display:inline-block}
+  .ev .imp.high{background:var(--neg)} .ev .imp.medium{background:var(--warn)}
+  .ev .fc{color:var(--quiet)}
+  .ev.blocked .when{color:var(--neg)}
+  @media (prefers-reduced-motion:reduce){
+    .track{animation:none}
+    .ticker{overflow-x:auto}
+  }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="name">Trade Replicator</div>
+  <div class="hgroup">
+    <span id="news-state">No news window</span>
+    <span id="updated">—</span>
+    <span id="run-state" class="state">Running</span>
+    <button id="kill" class="danger" onclick="toggleKill()">Kill switch</button>
+  </div>
+</header>
+
+<main>
+  <div class="banner" id="banner"></div>
+
+  <section>
+    <span class="lbl">Overview</span>
+    <div class="tiles" id="tiles"></div>
+  </section>
+
+  <section>
+    <div class="chart-head">
+      <span class="lbl">Equity — <span id="chart-acct">—</span></span>
+      <div class="ranges">
+        <button data-h="6">6h</button>
+        <button data-h="24" class="on">24h</button>
+        <button data-h="168">7d</button>
+      </div>
+    </div>
+    <figure>
+      <svg id="chart" viewBox="0 0 900 190" preserveAspectRatio="none" role="img"
+           aria-label="Equity over time"></svg>
+      <div class="tip" id="tip"></div>
+    </figure>
+    <div class="empty" id="chart-empty">No equity samples yet — they start once an Executor checks in.</div>
+  </section>
+
+  <section>
+    <span class="lbl">Clone accounts</span>
+    <div class="tw"><table>
+      <thead><tr>
+        <th>Account</th><th>Platform</th><th>Enabled</th><th>Copy mode</th>
+        <th class="r">Risk</th><th class="r">Balance</th><th class="r">Daily P&amp;L</th>
+        <th>Status</th><th class="r"></th>
+      </tr></thead>
+      <tbody id="accounts"></tbody>
+    </table></div>
+  </section>
+
+  <div class="cols">
+    <section>
+      <span class="lbl">Signals — main account</span>
+      <div class="tw"><table>
+        <thead><tr><th>Time</th><th>Event</th><th>Symbol</th><th>Dir</th>
+          <th class="r">Volume</th><th class="r">SL → TP</th></tr></thead>
+        <tbody id="signals"></tbody>
+      </table></div>
+    </section>
+    <section>
+      <span class="lbl">Commands — clone execution</span>
+      <div class="tw"><table>
+        <thead><tr><th>Time</th><th>Account</th><th>Type</th><th>Dir</th>
+          <th>Status</th><th>Result</th></tr></thead>
+        <tbody id="commands"></tbody>
+      </table></div>
+    </section>
+  </div>
+</main>
+
+<div class="ticker" aria-label="Economic calendar">
+  <div class="cap">Calendar</div>
+  <div class="track" id="track"></div>
+</div>
+
+<script>
+// Token, only needed when the Hub runs on another machine: open once as /?token=…
+const TOKEN = (() => {
+  const t = new URLSearchParams(location.search).get('token');
+  try { if (t) sessionStorage.setItem('hubToken', t);
+        return t || sessionStorage.getItem('hubToken') || ''; }
+  catch (_) { return t || ''; }
+})();
+
+async function api(method, path, body) {
+  const headers = {'Content-Type':'application/json'};
+  if (TOKEN) headers['X-Hub-Token'] = TOKEN;
+  const opts = {method, headers};
+  if (body) opts.body = JSON.stringify(body);
+  const r = await fetch(path, opts);
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(data.error || ('HTTP ' + r.status));
+  return data;
+}
+
+const esc = s => String(s == null ? '' : s).replace(/[&<>"]/g,
+  c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const n2 = (v, d=2) => v == null ? '—' : Number(v).toFixed(d);
+const clock = s => s ? String(s).replace('T',' ').slice(11,19) : '—';
+const signed = v => {
+  if (v == null) return '<span class="mono">—</span>';
+  const s = (v >= 0 ? '+' : '') + Number(v).toFixed(2) + '%';
+  return `<span class="num ${v >= 0 ? 'pos' : 'neg'}">${s}</span>`;
+};
+
+let killed = false, accountId = null, hours = 24, series = [];
+
+// ── kill switch ────────────────────────────────────────────────────────────
+async function toggleKill() {
+  const q = killed ? 'Resume trade replication?'
+                   : 'Enable the kill switch? All new signals will be blocked.';
+  if (!confirm(q)) return;
+  try { await api('POST', killed ? '/control/resume' : '/control/kill'); }
+  catch (e) { alert(e.message); }
+  refresh();
+}
+
+async function patchAccount(id, field, value) {
+  if (typeof value === 'number' && !isFinite(value)) { refresh(); return; }  // empty risk box
+  if (field === 'inverse') {
+    const msg = value
+      ? `Switch ${id} to INVERSE? New trades take the opposite side of the main account.`
+      : `Switch ${id} back to SAME SIDE? New trades copy the main account's direction.`;
+    if (!confirm(msg + '\n\nPositions already open keep their current side.')) { refresh(); return; }
+  }
+  try { await api('PATCH', `/accounts/${id}`, {[field]: value}); }
+  catch (e) { alert(`Could not update ${field}: ${e.message}`); }
+  refresh();
+}
+
+async function resetCircuit(id) {
+  if (!confirm(`Reset the circuit breaker for ${id}?`)) return;
+  try { await api('POST', `/accounts/${id}/reset-circuit`); } catch (e) { alert(e.message); }
+  refresh();
+}
+
+// ── tiles ──────────────────────────────────────────────────────────────────
+function renderTiles(accounts, commands) {
+  const a = accounts[0];
+  const open = commands.filter(c => c.status === 'PENDING' || c.status === 'DISPATCHED').length;
+  const failed = commands.filter(c => c.status === 'FAILED').length;
+  const cur = a && a.currency ? ' ' + a.currency : '';
+  const tiles = [
+    ['Balance', a && a.balance != null ? n2(a.balance) + cur : '—',
+     a ? a.id : 'no account configured'],
+    ['Equity', a && a.equity != null ? n2(a.equity) + cur : '—',
+     a && a.balance != null && a.equity != null
+       ? (a.equity - a.balance >= 0 ? '+' : '') + n2(a.equity - a.balance) + ' open' : ''],
+    ['Daily P&L', a ? (a.daily_pnl_pct == null ? '—' : signed(a.daily_pnl_pct)) : '—',
+     a ? 'limit −' + n2(a.daily_loss_limit_pct, 1) + '%' : ''],
+    ['In flight', String(open),
+     failed ? `<span class="neg">${failed} failed</span>` : 'commands queued'],
+  ];
+  document.getElementById('tiles').innerHTML = tiles.map(([l, v, s]) => `
+    <div class="tile"><span class="lbl">${l}</span>
+      <div class="v num">${v}</div><div class="s">${s || ''}</div></div>`).join('');
+}
+
+// ── equity chart ───────────────────────────────────────────────────────────
+const W = 900, H = 190, PAD = {t: 12, r: 52, b: 22, l: 4};
+
+function drawChart(points) {
+  const svg = document.getElementById('chart');
+  const empty = document.getElementById('chart-empty');
+  series = points;
+  if (points.length < 2) { svg.innerHTML = ''; empty.style.display = 'block'; return; }
+  empty.style.display = 'none';
+
+  const vals = points.map(p => p.equity);
+  const t0 = Date.parse(points[0].ts + 'Z'), t1 = Date.parse(points[points.length-1].ts + 'Z');
+  let lo = Math.min(...vals), hi = Math.max(...vals);
+  const base = points[0].balance != null ? points[0].balance : vals[0];
+  lo = Math.min(lo, base); hi = Math.max(hi, base);
+  const pad = (hi - lo) * 0.12 || Math.max(1, hi * 0.0005);
+  lo -= pad; hi += pad;
+
+  const x = t => PAD.l + ((t - t0) / Math.max(1, t1 - t0)) * (W - PAD.l - PAD.r);
+  const y = v => PAD.t + (1 - (v - lo) / Math.max(1e-9, hi - lo)) * (H - PAD.t - PAD.b);
+
+  const d = points.map((p, i) =>
+    (i ? 'L' : 'M') + x(Date.parse(p.ts + 'Z')).toFixed(1) + ' ' + y(p.equity).toFixed(1)).join(' ');
+
+  // Keep only ticks that are far enough apart on screen to be legible; the
+  // baseline and the low tick otherwise print over each other.
+  const ticks = [];
+  [hi - pad, base, lo + pad].forEach(v => {
+    if (!ticks.some(t => Math.abs(y(t) - y(v)) < 14)) ticks.push(v);
+  });
+  const grid = ticks.map(v => `
+    <line class="grid" x1="${PAD.l}" x2="${W - PAD.r}" y1="${y(v).toFixed(1)}" y2="${y(v).toFixed(1)}"/>
+    <text class="axis" x="${W - PAD.r + 8}" y="${(y(v) + 3).toFixed(1)}">${n2(v)}</text>`).join('');
+
+  const fmt = ts => new Date(ts).toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'});
+  svg.innerHTML = `
+    ${grid}
+    <line class="base" x1="${PAD.l}" x2="${W - PAD.r}" y1="${y(base).toFixed(1)}" y2="${y(base).toFixed(1)}"/>
+    <path class="line" d="${d}"/>
+    <text class="axis" x="${PAD.l}" y="${H - 4}">${fmt(t0)}</text>
+    <text class="axis" x="${W - PAD.r}" y="${H - 4}" text-anchor="end">${fmt(t1)}</text>
+    <g id="hover" style="display:none">
+      <line class="cross" y1="${PAD.t}" y2="${H - PAD.b}"/>
+      <circle class="dot" r="3.5"/>
+    </g>
+    <rect id="hit" x="${PAD.l}" y="${PAD.t}" width="${W - PAD.l - PAD.r}"
+          height="${H - PAD.t - PAD.b}" fill="transparent"/>`;
+  svg._x = x; svg._y = y;
+}
+
+function chartHover(ev) {
+  const svg = document.getElementById('chart'), tip = document.getElementById('tip');
+  const hov = svg.querySelector('#hover');
+  if (!series.length || !hov) return;
+  const box = svg.getBoundingClientRect();
+  const px = (ev.clientX - box.left) / box.width * W;
+  let best = 0, bd = Infinity;
+  series.forEach((p, i) => {
+    const d = Math.abs(svg._x(Date.parse(p.ts + 'Z')) - px);
+    if (d < bd) { bd = d; best = i; }
+  });
+  const p = series[best];
+  const cx = svg._x(Date.parse(p.ts + 'Z')), cy = svg._y(p.equity);
+  hov.style.display = '';
+  hov.querySelector('line').setAttribute('x1', cx);
+  hov.querySelector('line').setAttribute('x2', cx);
+  hov.querySelector('circle').setAttribute('cx', cx);
+  hov.querySelector('circle').setAttribute('cy', cy);
+  tip.style.display = 'block';
+  tip.innerHTML = `<span class="t">${new Date(p.ts + 'Z').toLocaleString()}</span>
+    equity ${n2(p.equity)} · balance ${n2(p.balance)}`;
+  const left = cx / W * box.width;
+  tip.style.left = Math.min(Math.max(0, left - tip.offsetWidth / 2), box.width - tip.offsetWidth) + 'px';
+  tip.style.top = (cy / H * box.height - tip.offsetHeight - 10) + 'px';
+}
+
+function chartLeave() {
+  const hov = document.querySelector('#hover');
+  if (hov) hov.style.display = 'none';
+  document.getElementById('tip').style.display = 'none';
+}
+
+document.getElementById('chart').addEventListener('mousemove', chartHover);
+document.getElementById('chart').addEventListener('mouseleave', chartLeave);
+document.querySelectorAll('.ranges button').forEach(b => b.onclick = () => {
+  hours = Number(b.dataset.h);
+  document.querySelectorAll('.ranges button').forEach(x => x.classList.toggle('on', x === b));
+  loadChart();
+});
+
+async function loadChart() {
+  if (!accountId) return;
+  document.getElementById('chart-acct').textContent = accountId;
+  try { drawChart((await api('GET', `/history/${accountId}?hours=${hours}`)).points || []); }
+  catch (_) { drawChart([]); }
+}
+
+// ── tables ─────────────────────────────────────────────────────────────────
+function renderAccounts(accounts) {
+  document.getElementById('accounts').innerHTML = accounts.map(a => {
+    const status = a.circuit_broken ? '<span class="tag bad">Circuit broken</span>'
+      : !a.enabled ? '<span class="tag wait">Disabled</span>'
+      : a.last_seen ? '<span class="tag ok">Online</span>'
+      : '<span class="tag wait">Waiting</span>';
+    return `<tr>
+      <td>${esc(a.id)}</td>
+      <td class="tag">${esc(a.platform)}</td>
+      <td><label class="sw"><input type="checkbox" ${a.enabled ? 'checked' : ''}
+            onchange="patchAccount('${a.id}','enabled',this.checked)"><span class="box"></span></label></td>
+      <td><label class="sw" title="Off = same side as main. On = opposite side.">
+            <input type="checkbox" ${a.inverse ? 'checked' : ''}
+              onchange="patchAccount('${a.id}','inverse',this.checked)"><span class="box"></span>
+            <span class="txt">${a.inverse ? 'Inverse' : 'Same'}</span></label></td>
+      <td class="r"><input class="risk num" type="number" min="0.01" max="10" step="0.05"
+            value="${a.risk_pct}" title="Risk % of balance per trade"
+            onblur="patchAccount('${a.id}','risk_pct',parseFloat(this.value))"><span
+            class="pct">%</span></td>
+      <td class="r num">${a.balance != null ? n2(a.balance) + ' ' + (a.currency || '') : '—'}</td>
+      <td class="r">${signed(a.daily_pnl_pct)}</td>
+      <td>${status}</td>
+      <td class="r">${a.circuit_broken
+        ? `<button onclick="resetCircuit('${a.id}')">Reset</button>` : ''}</td>
+    </tr>`;
+  }).join('') || '<tr><td colspan="9" class="empty">No accounts configured</td></tr>';
+}
+
+function renderSignals(rows) {
+  document.getElementById('signals').innerHTML = rows.map(s => `
+    <tr>
+      <td class="mono">${clock(s.received_at)}</td>
+      <td class="tag">${esc(s.event_type)}</td>
+      <td>${esc(s.symbol) || '—'}</td>
+      <td class="tag ${s.direction === 'BUY' ? 'ok' : s.direction === 'SELL' ? 'bad' : ''}">${esc(s.direction) || '—'}</td>
+      <td class="r num">${n2(s.volume)}</td>
+      <td class="r mono">${s.sl || s.tp ? n2(s.sl,5) + ' → ' + n2(s.tp,5) : '—'}</td>
+    </tr>`).join('') || '<tr><td colspan="6" class="empty">No signals yet</td></tr>';
+}
+
+function renderCommands(rows) {
+  document.getElementById('commands').innerHTML = rows.map(c => {
+    let p = {}; try { p = JSON.parse(c.payload || '{}'); } catch (_) {}
+    const cls = c.status === 'SUCCESS' ? 'ok' : c.status === 'FAILED' ? 'bad' : 'wait';
+    return `<tr>
+      <td class="mono">${clock(c.created_at)}</td>
+      <td>${esc(c.account_id)}</td>
+      <td class="tag">${esc(c.command_type)}</td>
+      <td class="tag ${p.direction === 'BUY' ? 'ok' : p.direction === 'SELL' ? 'bad' : ''}">${esc(p.direction) || '—'}</td>
+      <td class="tag ${cls}">${esc(c.status)}</td>
+      <td><span class="trunc" title="${esc(c.result)}">${esc(c.result) || '—'}</span></td>
+    </tr>`;
+  }).join('') || '<tr><td colspan="6" class="empty">No commands yet</td></tr>';
+}
+
+// ── ticker ─────────────────────────────────────────────────────────────────
+function renderTicker(events) {
+  const track = document.getElementById('track');
+  if (!events.length) {
+    track.innerHTML = '<span class="ev"><span class="fc">No calendar events loaded — '
+      + 'the Hub could not reach the ForexFactory feed.</span></span>';
+    track.style.animation = 'none';
+    return;
+  }
+  const item = e => {
+    const t = new Date(e.time);
+    const when = e.minutes < 0 ? 'now'
+      : e.minutes < 60 ? 'in ' + e.minutes + 'm'
+      : t.toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'});
+    const day = e.minutes > 60 * 12
+      ? ' ' + t.toLocaleDateString([], {weekday:'short'}) : '';
+    const fc = [e.forecast && 'f ' + e.forecast, e.previous && 'p ' + e.previous]
+      .filter(Boolean).join(' · ');
+    return `<span class="ev ${e.blocked ? 'blocked' : ''}">
+      <span class="imp ${esc(e.impact)}"></span>
+      <span class="when">${esc(when + day)}</span>
+      <span class="cur">${esc(e.currency)}</span>
+      <span>${esc(e.title)}</span>
+      ${fc ? `<span class="fc">${esc(fc)}</span>` : ''}</span>`;
+  };
+  const html = events.map(item).join('');
+  track.innerHTML = html + html;                 // duplicated for a seamless loop
+  track.style.animation = '';
+  track.style.animationDuration = Math.max(40, events.length * 4) + 's';
+}
+
+// ── refresh ────────────────────────────────────────────────────────────────
+async function refresh() {
+  try {
+    const [status, news] = await Promise.all([api('GET','/status'), api('GET','/news/status')]);
+    killed = status.kill_switch;
+    const run = document.getElementById('run-state');
+    run.textContent = killed ? 'Halted' : 'Running';
+    run.className = 'state' + (killed ? ' off' : '');
+    document.getElementById('kill').textContent = killed ? 'Resume' : 'Kill switch';
+
+    const accounts = status.accounts || [];
+    if (!accountId && accounts.length) { accountId = accounts[0].id; loadChart(); }
+
+    renderTiles(accounts, status.recent_commands || []);
+    if (!(document.activeElement && document.activeElement.classList.contains('risk')))
+      renderAccounts(accounts);
+    renderSignals(status.recent_signals || []);
+    renderCommands(status.recent_commands || []);
+
+    document.getElementById('news-state').textContent = news.window_active
+      ? 'News window open' : 'No news window';
+    const banner = document.getElementById('banner');
+    banner.classList.toggle('on', !!news.window_active);
+    if (news.window_active) {
+      banner.textContent = `News window open — ${news.event_name} · `
+        + `${(news.affected_currencies || []).join(', ')} · take-profits removed, new opens blocked`;
+    }
+    document.getElementById('updated').textContent =
+      'Updated ' + new Date().toLocaleTimeString();
+  } catch (e) {
+    document.getElementById('updated').textContent = 'Hub unreachable';
+  }
+}
+
+async function refreshTicker() {
+  try { renderTicker((await api('GET','/news/upcoming')).events || []); }
+  catch (_) { renderTicker([]); }
+}
+
+refresh(); refreshTicker();
+setInterval(refresh, 5000);
+setInterval(loadChart, 60000);
+setInterval(refreshTicker, 300000);
+</script>
+</body>
+</html>

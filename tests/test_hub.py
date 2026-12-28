@@ -1,0 +1,380 @@
+"""End-to-end tests for the Hub, simulating the Watcher and Executor EAs.
+
+Run:  python -m pytest tests -q      (or: python tests/test_hub.py)
+No MetaTrader, network or real accounts needed.
+"""
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+MAIN_LOGIN  = "10000001"      # placeholders: the suite never touches a real account
+CLONE_LOGIN = "10000002"
+
+_tmp = tempfile.mkdtemp()
+_cfg = Path(_tmp) / "config"
+_cfg.mkdir()
+# The suite provisions its own accounts.yaml so it never depends on — or
+# reveals — the installation's private config, and runs the same on CI.
+(_cfg / "accounts.yaml").write_text(f"""
+accounts:
+  clone_01:
+    platform: MT5
+    login: {CLONE_LOGIN}
+    enabled: true
+    inverse: false
+    risk_pct: 1.0
+    max_lot: 10.0
+    min_lot: 0.01
+    lot_step: 0.01
+    daily_loss_limit_pct: 5.0
+""")
+(_cfg / "instruments.yaml").write_text((ROOT / "config" / "instruments.yaml").read_text())
+
+os.environ["DB_PATH"] = os.path.join(_tmp, "test.db")
+os.environ["CONFIG_DIR"] = str(_cfg)
+os.environ["KILL_SWITCH_PATH"] = os.path.join(_tmp, "KILL")
+os.environ["HUB_AUTH_TOKEN"] = "secret-test-token"
+os.environ["MAIN_ACCOUNT_LOGIN"] = MAIN_LOGIN
+for k in ("ALERT_TELEGRAM_TOKEN", "ALERT_WEBHOOK_URL"):
+    os.environ[k] = ""
+
+import hub  # noqa: E402  (loads .env, but does not override the above)
+from hub import database, main, config, news_guard  # noqa: E402
+
+ACCT = "clone_01"
+LOCAL = {"REMOTE_ADDR": "127.0.0.1"}
+_seq = [0]
+
+
+def eid():
+    _seq[0] += 1
+    return f"{MAIN_LOGIN}-1-{_seq[0]}"
+
+
+class HubTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        database.init_db()
+        config.load_all()
+        cls.c = main.app.test_client()
+
+    def setUp(self):
+        with database.get_db() as conn:
+            for t in ("commands", "signals", "clone_positions", "account_overrides",
+                      "news_tp_backup", "daily_pnl", "account_state"):
+                conn.execute(f"DELETE FROM {t}")
+        config._runtime_overrides.clear()
+        config.load_all()
+        main._main_positions.clear()
+        main._have_snapshot.clear()
+        self.checkin(10000.0)
+
+    # --- simulated EAs --------------------------------------------------
+    def signal(self, **kw):
+        kw.setdefault("event_id", eid())
+        kw.setdefault("timestamp", "2026.09.22 12:00:00")
+        r = self.c.post("/signal", json=kw, environ_base=LOCAL)
+        self.assertEqual(r.status_code, 200, r.data)
+        return r.get_json()
+
+    def checkin(self, balance=10000.0, equity=None):
+        r = self.c.post(f"/commands/{ACCT}/pending", environ_base=LOCAL,
+                        json={"balance": balance, "equity": equity or balance,
+                              "currency": "EUR", "login": CLONE_LOGIN})
+        self.assertEqual(r.status_code, 200)
+        return r.get_json()
+
+    def report(self, cmd_id, status="SUCCESS", ticket="900", volume=0.0, msg="ok"):
+        r = self.c.post(f"/commands/{cmd_id}/result", environ_base=LOCAL, json={
+            "status": status, "clone_ticket": ticket, "account_id": ACCT,
+            "volume": volume, "message": msg})
+        self.assertEqual(r.status_code, 200)
+
+    def open_main(self, pos="1001", direction="BUY", sl=1.0845, tp=1.0935, vol=1.0):
+        return self.signal(event_type="OPEN", symbol="EURUSD", direction=direction,
+                           volume=vol, entry_price=1.0875, sl=sl, tp=tp,
+                           ticket_id="5" + pos, position_id=pos, order_type="MARKET")
+
+    # --- tests ----------------------------------------------------------
+    def test_open_sizes_from_clone_balance_and_exact_distance(self):
+        self.assertEqual(self.open_main()["commands"], 1)
+        cmds = self.checkin()
+        self.assertEqual(len(cmds), 1)
+        c = cmds[0]
+        self.assertEqual(c["type"], "OPEN")
+        self.assertEqual(c["direction"], "BUY")
+        self.assertAlmostEqual(c["risk_amount"], 100.0)       # 1% of 10k
+        self.assertAlmostEqual(c["sl_pips"], 30.0)
+        self.assertAlmostEqual(c["sl_distance"], 0.003)
+        self.assertEqual(c["position_id"], "1001")
+        # compact JSON, which the EA's string parser relies on
+        r = self.c.post(f"/commands/{ACCT}/pending", json={}, environ_base=LOCAL)
+        self.assertNotIn(b'": ', r.data)
+
+    def test_duplicate_event_not_copied_twice(self):
+        body = dict(event_type="OPEN", symbol="EURUSD", direction="BUY", volume=1,
+                    entry_price=1.1, sl=1.09, tp=1.12, ticket_id="1", position_id="1",
+                    event_id=f"{MAIN_LOGIN}-9-9", timestamp="t")
+        self.assertEqual(self.signal(**body)["status"], "ok")
+        self.assertEqual(self.signal(**body)["status"], "duplicate")
+        self.assertEqual(len(self.checkin()), 1)
+
+    def test_fill_tracked_under_position_id_then_partial_and_close(self):
+        self.open_main(pos="2001", vol=2.0)
+        cmd = self.checkin()[0]
+        self.report(cmd["id"], volume=0.33)
+        rows = database.get_open_clone_positions(ACCT)
+        self.assertEqual(len(rows), 1, rows)            # no orphan deal-ticket row
+        self.assertEqual(rows[0]["main_ticket"], "2001")
+        self.assertAlmostEqual(rows[0]["volume"], 0.33)
+
+        # master closes half of 2.0 lots
+        self.signal(event_type="PARTIAL_CLOSE", symbol="EURUSD", position_id="2001",
+                    ticket_id="777", volume=2.0, remaining_volume=1.0,
+                    close_volume=1.0, close_price=1.09)
+        pc = self.checkin()[0]
+        self.assertEqual(pc["type"], "PARTIAL_CLOSE")
+        self.assertAlmostEqual(pc["close_volume"], 0.17, places=2)
+        self.report(pc["id"], volume=0.16)
+        self.assertAlmostEqual(database.get_clone_position(ACCT, "2001")["volume"], 0.17)
+
+        self.signal(event_type="CLOSE", symbol="EURUSD", position_id="2001",
+                    ticket_id="778", volume=1.0, close_volume=1.0)
+        cl = self.checkin()[0]
+        self.assertEqual(cl["type"], "CLOSE")
+        self.report(cl["id"], ticket="")
+        # CLOSE result carries no ticket; the row is closed via main_ticket anyway
+        self.report(cl["id"], ticket="x")
+        self.assertEqual(database.get_open_clone_positions(ACCT), [])
+
+    def test_inverse_toggle_and_existing_positions_keep_their_side(self):
+        r = self.c.patch(f"/accounts/{ACCT}", json={"inverse": True}, environ_base=LOCAL)
+        self.assertEqual(r.status_code, 200)
+        self.open_main(pos="3001", direction="BUY", sl=1.0845, tp=1.0935)
+        c = self.checkin()[0]
+        self.assertEqual(c["direction"], "SELL")
+        self.assertAlmostEqual(c["sl"], 1.0905)
+        self.assertAlmostEqual(c["tp"], 1.0815)
+        self.report(c["id"], volume=0.3)
+
+        # user flips back to same-side while 3001 is still open
+        self.c.patch(f"/accounts/{ACCT}", json={"inverse": False}, environ_base=LOCAL)
+        self.signal(event_type="MODIFY_SLTP", symbol="EURUSD", direction="BUY",
+                    volume=1, sl=1.0860, tp=1.0935, ticket_id="3001", position_id="3001")
+        m = self.checkin()[0]
+        self.assertEqual(m["type"], "MODIFY_SLTP")
+        self.assertAlmostEqual(m["sl"], 1.0890)   # still mirrored: SL above a SELL
+        self.assertAlmostEqual(m["tp"], 1.0815)
+
+        # a NEW trade after the flip is same-side
+        self.open_main(pos="3002", direction="BUY")
+        self.assertEqual(self.checkin()[0]["direction"], "BUY")
+
+    def test_inverse_persists_across_restart(self):
+        self.c.patch(f"/accounts/{ACCT}", json={"inverse": True}, environ_base=LOCAL)
+        config._runtime_overrides.clear()
+        config.load_all()
+        self.assertTrue(config.get_account(ACCT).inverse)
+
+    def test_inverse_pending_limit_becomes_stop(self):
+        self.c.patch(f"/accounts/{ACCT}", json={"inverse": True}, environ_base=LOCAL)
+        self.signal(event_type="PENDING_PLACE", symbol="EURUSD", direction="BUY",
+                    volume=1, entry_price=1.08, sl=1.077, tp=1.086, order_type="LIMIT",
+                    ticket_id="4001", position_id="0")
+        c = self.checkin()[0]
+        self.assertEqual((c["direction"], c["order_type"]), ("SELL", "STOP"))
+        self.assertAlmostEqual(c["sl"], 1.083)
+
+    def test_risk_bounds_enforced(self):
+        r = self.c.patch(f"/accounts/{ACCT}", json={"risk_pct": 50}, environ_base=LOCAL)
+        self.assertEqual(r.status_code, 400)
+
+    def test_auth(self):
+        remote = {"REMOTE_ADDR": "203.0.113.9"}
+        self.assertEqual(self.c.get("/status", environ_base=remote).status_code, 401)
+        ok = self.c.get("/status", environ_base=remote,
+                        headers={"X-Hub-Token": "secret-test-token"})
+        self.assertEqual(ok.status_code, 200)
+        self.assertEqual(self.c.get("/status", environ_base=LOCAL).status_code, 200)
+
+    def test_reconcile_snapshot_replaces_old_state(self):
+        main._main_positions["stale"] = {"ticket_id": "stale"}
+        self.signal(event_type="RECONCILE_BEGIN", symbol="", ticket_id="1")
+        self.signal(event_type="RECONCILE", symbol="EURUSD", direction="BUY", volume=1,
+                    entry_price=1.1, ticket_id="6001", position_id="6001", order_type="MARKET")
+        self.signal(event_type="RECONCILE", symbol="EURUSD", direction="BUY", volume=1,
+                    entry_price=1.1, ticket_id="6002", position_id="0", order_type="LIMIT")
+        self.signal(event_type="RECONCILE_END", symbol="", ticket_id="2")
+        snap = self.c.get("/reconcile", environ_base=LOCAL).get_json()
+        self.assertEqual([p["ticket_id"] for p in snap["positions"]], ["6001"])
+        self.assertEqual(self.checkin(), [])   # reconcile never trades
+        status = self.c.get("/status", environ_base=LOCAL).get_json()
+        self.assertEqual(status["recent_signals"], [])  # hidden from the feed
+
+    def test_non_retryable_failure_given_up_and_phantom_cleared(self):
+        self.open_main(pos="7001")
+        c = self.checkin()[0]
+        self.report(c["id"], status="FAILED", ticket="", msg="Lot size below minimum — skipped")
+        with database.get_db() as conn:
+            conn.execute("UPDATE commands SET completed_at=datetime('now','-1 hour')")
+        cmd = database.fetch_failed_commands()[0]
+        self.assertFalse(main._is_retryable(cmd))
+        database.exhaust_retries(cmd["id"], main._MAX_RETRIES)
+        main._on_command_given_up(cmd)
+        self.assertEqual(database.fetch_failed_commands(), [])
+        self.assertEqual(database.get_open_clone_positions(ACCT), [])
+
+    def test_retry_waits_for_backoff(self):
+        self.open_main(pos="8001")
+        c = self.checkin()[0]
+        self.report(c["id"], status="FAILED", ticket="", msg="Open failed: 10004 Requote")
+        self.assertFalse(database.failed_long_enough(c["id"], 15))
+        with database.get_db() as conn:
+            conn.execute("UPDATE commands SET completed_at=datetime('now','-20 seconds')")
+        self.assertTrue(database.failed_long_enough(c["id"], 15))
+        self.assertTrue(main._is_retryable(database.fetch_failed_commands()[0]))
+
+    def test_no_retry_of_open_after_main_closed(self):
+        main._have_snapshot.set()
+        self.open_main(pos="8101")
+        c = self.checkin()[0]
+        self.report(c["id"], status="FAILED", ticket="", msg="Open failed: 10004 Requote")
+        self.signal(event_type="CLOSE", symbol="EURUSD", position_id="8101",
+                    ticket_id="1", volume=1, close_volume=1)
+        self.assertFalse(main._is_retryable(database.fetch_failed_commands()[0]))
+
+    def test_risk_filled_in_when_balance_unknown_at_signal_time(self):
+        with database.get_db() as conn:
+            conn.execute("DELETE FROM account_state")
+        self.open_main(pos="9001")
+        c = self.checkin(balance=5000.0)[0]
+        self.assertAlmostEqual(c["risk_amount"], 50.0)
+
+    def test_news_window_keeps_tp_off_when_main_modifies(self):
+        self.open_main(pos="9101")
+        self.report(self.checkin()[0]["id"], volume=0.3)
+        with news_guard._state_lock:
+            news_guard._window_active = True
+            news_guard._window_currencies = {"USD"}
+        try:
+            self.signal(event_type="MODIFY_SLTP", symbol="EURUSD", direction="BUY",
+                        volume=1, sl=1.0860, tp=1.0950, ticket_id="9101", position_id="9101")
+            m = self.checkin()[0]
+            self.assertEqual(m["tp"], 0)
+            self.assertAlmostEqual(m["sl"], 1.0860)
+            backups = database.get_active_news_tp_backups()
+            self.assertAlmostEqual(backups[0]["original_tp"], 1.0950)
+            # new opens blocked during the window
+            self.assertEqual(self.open_main(pos="9102")["status"], "news_blocked")
+        finally:
+            with news_guard._state_lock:
+                news_guard._window_active = False
+                news_guard._window_currencies = set()
+
+    def test_kill_switch(self):
+        self.c.post("/control/kill", environ_base=LOCAL)
+        try:
+            self.assertEqual(self.open_main(pos="9201")["status"], "killed")
+        finally:
+            self.c.post("/control/resume", environ_base=LOCAL)
+
+    def test_currency_reported(self):
+        st = self.c.get("/status", environ_base=LOCAL).get_json()
+        self.assertEqual(st["accounts"][0]["currency"], "EUR")
+
+    def test_signal_from_clone_login_ignored(self):
+        r = self.signal(event_type="OPEN", symbol="EURUSD", direction="SELL", volume=1,
+                        entry_price=1.1, sl=1.11, ticket_id="1", position_id="1",
+                        event_id=f"{CLONE_LOGIN}-1-1")
+        self.assertEqual(r["status"], "wrong_account")
+        self.assertEqual(self.checkin(), [])
+
+    def test_executor_on_wrong_login_gets_nothing(self):
+        self.open_main(pos="9301")
+        for login in (MAIN_LOGIN, "123"):
+            r = self.c.post(f"/commands/{ACCT}/pending", environ_base=LOCAL,
+                            json={"balance": 1, "equity": 1, "login": login})
+            self.assertEqual(r.get_json(), [])
+        r = self.c.post(f"/commands/{ACCT}/pending", environ_base=LOCAL,
+                        json={"balance": 1, "equity": 1, "login": CLONE_LOGIN})
+        self.assertEqual(len(r.get_json()), 1)
+
+    def test_equity_history_recorded_and_served(self):
+        self.checkin(10000.0, 10120.0)
+        r = self.c.get(f"/history/{ACCT}?hours=24", environ_base=LOCAL).get_json()
+        self.assertEqual(len(r["points"]), 1)          # one sample per minute
+        self.assertAlmostEqual(r["points"][0]["equity"], 10000.0)
+        self.checkin(10000.0, 9000.0)
+        self.assertEqual(len(self.c.get(f"/history/{ACCT}", environ_base=LOCAL)
+                             .get_json()["points"]), 1)
+        self.assertEqual(self.c.get("/history/nope", environ_base=LOCAL).status_code, 404)
+
+    def test_news_ticker_endpoint(self):
+        import datetime as dt
+        soon = (dt.datetime.now(dt.timezone.utc) + dt.timedelta(minutes=45))
+        with news_guard._state_lock:
+            news_guard._all_events.clear()
+            news_guard._all_events.extend([
+                {"date": soon.isoformat(), "country": "USD", "title": "CPI m/m",
+                 "impact": "High", "forecast": "0.3%", "previous": "0.2%"},
+                {"date": (soon + dt.timedelta(days=9)).isoformat(), "country": "EUR",
+                 "title": "Too far out", "impact": "Low"},
+            ])
+        try:
+            events = self.c.get("/news/upcoming", environ_base=LOCAL).get_json()["events"]
+            self.assertEqual([e["title"] for e in events], ["CPI m/m"])
+            self.assertEqual(events[0]["currency"], "USD")
+            self.assertTrue(40 <= events[0]["minutes"] <= 50)
+        finally:
+            with news_guard._state_lock:
+                news_guard._all_events.clear()
+
+    def test_commands_carry_the_clone_ticket(self):
+        """The Executor finds its positions by ticket; comments are only a
+        fallback, because live brokers may rewrite them."""
+        self.open_main(pos="4101")
+        self.report(self.checkin()[0]["id"], ticket="7001", volume=0.5)
+
+        self.signal(event_type="MODIFY_SLTP", symbol="EURUSD", direction="BUY",
+                    volume=1, sl=1.0850, tp=1.0930, ticket_id="4101", position_id="4101")
+        mod = self.checkin()[0]
+        self.assertEqual(mod["clone_ticket"], "7001")
+
+        self.signal(event_type="PARTIAL_CLOSE", symbol="EURUSD", position_id="4101",
+                    ticket_id="4102", volume=1.0, close_volume=0.5, close_price=1.09)
+        self.assertEqual(self.checkin()[0]["clone_ticket"], "7001")
+
+        self.signal(event_type="CLOSE", symbol="EURUSD", position_id="4101",
+                    ticket_id="4103", volume=0.5, close_volume=0.5)
+        self.assertEqual(self.checkin()[0]["clone_ticket"], "7001")
+
+    def test_unknown_clone_ticket_is_empty_not_missing(self):
+        """A CLOSE for a position the clone never opened still dispatches —
+        the Executor treats 'nothing to close' as success."""
+        self.signal(event_type="CLOSE", symbol="EURUSD", position_id="4201",
+                    ticket_id="4202", volume=1, close_volume=1)
+        cmd = self.checkin()[0]
+        self.assertEqual(cmd["clone_ticket"], "")
+
+    def test_margin_failure_is_not_retried(self):
+        self.open_main(pos="4301")
+        cmd = self.checkin()[0]
+        self.report(cmd["id"], status="FAILED", ticket="",
+                    msg="Insufficient free margin for 1.03 lots: needs 3400.00, free 900.00")
+        self.assertFalse(main._is_retryable(database.fetch_failed_commands()[0]))
+
+    def test_dashboard_served(self):
+        r = self.c.get("/", environ_base=LOCAL)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn(b"Copy mode", r.data)
+        self.assertIn(b"Calendar", r.data)      # ticker
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
