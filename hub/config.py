@@ -56,6 +56,7 @@ def _load_accounts() -> Dict[str, AccountConfig]:
             symbol_suffix=cfg.get("symbol_suffix", ""),
             symbol_mappings=cfg.get("symbol_mappings", {}),
             inverse=cfg.get("inverse", False),
+            live=bool(cfg.get("live", False)),
             login=str(cfg.get("login", "") or ""),
         )
     return accounts
@@ -75,6 +76,7 @@ def _apply_runtime_overrides():
             acct = _accounts[acct_id]
             if "enabled"              in overrides: acct.enabled              = overrides["enabled"]
             if "inverse"              in overrides: acct.inverse              = overrides["inverse"]
+            if "live"                 in overrides: acct.live                 = overrides["live"]
             if "risk_pct"             in overrides: acct.risk_pct             = overrides["risk_pct"]
             if "daily_loss_limit_pct" in overrides: acct.daily_loss_limit_pct = overrides["daily_loss_limit_pct"]
             if "max_concurrent_risk_pct" in overrides: acct.max_concurrent_risk_pct = overrides["max_concurrent_risk_pct"]
@@ -134,7 +136,7 @@ _HEADER = """# Clone accounts for the Trade Replicator Hub.
 """
 
 _WRITABLE = {
-    "platform", "login", "enabled", "inverse", "risk_pct", "max_lot", "min_lot",
+    "platform", "login", "enabled", "inverse", "live", "risk_pct", "max_lot", "min_lot",
     "lot_step", "daily_loss_limit_pct", "max_concurrent_risk_pct",
     "symbol_prefix", "symbol_suffix", "symbol_mappings", "terminal_path",
 }
@@ -210,6 +212,7 @@ def validate_account(account_id: str, cfg: Dict[str, Any],
 
     clean["enabled"] = bool(clean.get("enabled", True))
     clean["inverse"] = bool(clean.get("inverse", False))
+    clean["live"] = bool(clean.get("live", False))
     for field, default in (("symbol_prefix", ""), ("symbol_suffix", "")):
         clean[field] = str(clean.get(field, default) or "")
     if not isinstance(clean.get("symbol_mappings", {}), dict):

@@ -17,7 +17,7 @@ from typing import Any, Dict, Optional, Tuple
 from .. import alerting, database, news_guard
 from ..config import get_instrument, resolve_symbol
 from ..database import (get_clone_position, insert_command, open_risk_total,
-                         upsert_clone_position)
+                         upsert_clone_position, armed_state)
 from ..models import AccountConfig, TradeSignal
 from ..sizing import calculate_risk_amount, get_sl_pips
 
@@ -37,6 +37,12 @@ def dispatch(
         return None
 
     if payload is None:
+        return None
+
+    refusal = _arming_refusal(account)
+    if refusal:
+        log.warning("[%s] %s", account.id, refusal)
+        alerting.alert(f"{account.id}: copy not taken. {refusal}", level="WARN")
         return None
 
     if cmd_type == "OPEN":
@@ -256,6 +262,25 @@ def _sl_distance(symbol: str, sl_pips: Optional[float]) -> float:
 # ---------------------------------------------------------------------------
 # Inversion logic
 # ---------------------------------------------------------------------------
+
+def _arming_refusal(account: AccountConfig) -> Optional[str]:
+    """A live account copies nothing until a human arms it for today.
+
+    Demo accounts are unaffected. This is the last thing standing between a
+    mistyped login and a real order, so it is checked for every command type,
+    not just opens.
+    """
+    if not account.live:
+        return None
+    state = armed_state(account.id)
+    if state["armed"]:
+        return None
+    if state["expired"]:
+        return ("this account is live and was armed on an earlier trading day. "
+                "Arm it again in the dashboard to resume copying.")
+    return ("this account is marked live and has not been armed. "
+            "Arm it in the dashboard to let copies through.")
+
 
 def _concurrent_risk_refusal(account: AccountConfig,
                              new_risk: Optional[float]) -> Optional[str]:

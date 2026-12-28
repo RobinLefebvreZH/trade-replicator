@@ -2,7 +2,7 @@ import json
 import sqlite3
 import threading
 from contextlib import contextmanager
-from datetime import date, datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Generator, List, Optional
 
@@ -12,6 +12,43 @@ def _utcnow():
 
 
 DB_PATH = Path(str(__import__("os").getenv("DB_PATH", "data/hub.db")))
+
+# A broker's trading day is not the host machine's calendar day. MT5 servers
+# usually run on EET (UTC+2, UTC+3 in summer), and that is the clock a prop
+# firm's daily loss rule is measured on. Each EA reports its own server offset
+# at check-in; until one has, this default stands in.
+DEFAULT_SERVER_OFFSET_MIN = int(
+    __import__("os").getenv("BROKER_UTC_OFFSET_MINUTES", "120")
+)
+_offset_cache: Dict[str, int] = {}
+
+
+def server_offset_minutes(account_id: str) -> int:
+    """Minutes the account's broker server runs ahead of UTC."""
+    if account_id in _offset_cache:
+        return _offset_cache[account_id]
+    try:
+        with get_db() as conn:
+            row = conn.execute(
+                "SELECT server_offset_min FROM account_state WHERE account_id=?",
+                (account_id,),
+            ).fetchone()
+    except sqlite3.Error:
+        row = None
+    value = row["server_offset_min"] if row and row["server_offset_min"] is not None \
+        else DEFAULT_SERVER_OFFSET_MIN
+    _offset_cache[account_id] = int(value)
+    return int(value)
+
+
+def trading_day(account_id: str) -> str:
+    """The broker's calendar date for this account, as YYYY-MM-DD.
+
+    Every daily figure keys on this rather than date.today(), so the daily loss
+    limit rolls over when the broker's day does and not when the machine
+    running the Hub happens to pass midnight.
+    """
+    return (_utcnow() + timedelta(minutes=server_offset_minutes(account_id))).date().isoformat()
 _local = threading.local()
 
 
@@ -43,6 +80,13 @@ def init_db():
             -- event_id is generated once by the Watcher when an event is
             -- first queued, and reused on every retry of that same event.
             -- The UNIQUE index below is what makes replay safe.
+            -- The Executor's last answer about which symbols it can trade.
+            CREATE TABLE IF NOT EXISTS symbol_checks (
+                account_id  TEXT PRIMARY KEY,
+                checked_at  TEXT,
+                result      TEXT
+            );
+
             CREATE TABLE IF NOT EXISTS signals (
                 id           INTEGER PRIMARY KEY AUTOINCREMENT,
                 event_id     TEXT,
@@ -235,6 +279,12 @@ def _migrate():
             conn.execute("ALTER TABLE account_state ADD COLUMN dry_run INTEGER")
         if "ea_version" not in st_cols:
             conn.execute("ALTER TABLE account_state ADD COLUMN ea_version TEXT")
+        # How far the broker's clock runs ahead of UTC, as the EA reports it.
+        if "server_offset_min" not in st_cols:
+            conn.execute("ALTER TABLE account_state ADD COLUMN server_offset_min INTEGER")
+        # A live account does nothing until a human arms it (see models.py).
+        if "armed_at" not in st_cols:
+            conn.execute("ALTER TABLE account_state ADD COLUMN armed_at TEXT")
 
         cmd_cols = {
             r["name"] for r in conn.execute("PRAGMA table_info(commands)").fetchall()
@@ -413,8 +463,20 @@ def fetch_failed_commands(max_retries: int = 3) -> List[Dict[str, Any]]:
 def upsert_account_state(account_id: str, balance: float, equity: float,
                          currency: Optional[str] = None,
                          dry_run: Optional[bool] = None,
-                         ea_version: Optional[str] = None):
-    today = date.today().isoformat()
+                         ea_version: Optional[str] = None,
+                         server_offset_min: Optional[int] = None):
+    if server_offset_min is not None:
+        with get_db() as conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO account_state (account_id) VALUES (?)",
+                (account_id,),
+            )
+            conn.execute(
+                "UPDATE account_state SET server_offset_min=? WHERE account_id=?",
+                (int(server_offset_min), account_id),
+            )
+        _offset_cache[account_id] = int(server_offset_min)
+    today = trading_day(account_id)
     with get_db() as conn:
         if currency or dry_run is not None or ea_version:
             conn.execute(
@@ -462,6 +524,75 @@ def upsert_account_state(account_id: str, balance: float, equity: float,
             )
 
 
+def recent_main_symbols(limit: int = 25) -> List[str]:
+    """Symbols the main account has actually traded, newest first."""
+    with get_db() as conn:
+        rows = conn.execute(
+            """SELECT DISTINCT symbol FROM signals
+               ORDER BY id DESC LIMIT ?""", (limit,)).fetchall()
+        return [r["symbol"] for r in rows if r["symbol"]]
+
+
+def record_symbol_check(account_id: str, symbols: Dict[str, Any]):
+    """Store the Executor's answer to a SYMBOL_CHECK, replacing the last one."""
+    with get_db() as conn:
+        conn.execute(
+            """INSERT INTO symbol_checks (account_id, checked_at, result)
+               VALUES (?, datetime('now'), ?)
+               ON CONFLICT(account_id) DO UPDATE SET
+                   checked_at=excluded.checked_at,
+                   result=excluded.result""",
+            (account_id, json.dumps(symbols)),
+        )
+
+
+def get_symbol_check(account_id: str) -> Dict[str, Any]:
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT checked_at, result FROM symbol_checks WHERE account_id=?",
+            (account_id,),
+        ).fetchone()
+    if not row:
+        return {}
+    try:
+        return {"checked_at": row["checked_at"], "symbols": json.loads(row["result"])}
+    except (TypeError, ValueError):
+        return {"checked_at": row["checked_at"], "symbols": {}}
+
+
+def arm_account(account_id: str, armed: bool = True):
+    """Arm or disarm a live account. Arming lasts for the broker's current day."""
+    with get_db() as conn:
+        conn.execute("INSERT OR IGNORE INTO account_state (account_id) VALUES (?)",
+                     (account_id,))
+        conn.execute("UPDATE account_state SET armed_at=? WHERE account_id=?",
+                     (_utcnow().isoformat(sep=" ", timespec="seconds") if armed
+                      else None, account_id))
+
+
+def armed_state(account_id: str) -> Dict[str, Any]:
+    """Whether this account is armed, and since when.
+
+    Arming expires with the broker's trading day, so a live account has to be
+    armed again each day rather than staying hot indefinitely.
+    """
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT armed_at FROM account_state WHERE account_id=?",
+            (account_id,),
+        ).fetchone()
+    at = row["armed_at"] if row else None
+    if not at:
+        return {"armed": False, "armed_at": None, "expired": False}
+    offset = timedelta(minutes=server_offset_minutes(account_id))
+    try:
+        when = datetime.fromisoformat(at)
+    except ValueError:
+        return {"armed": False, "armed_at": at, "expired": True}
+    same_day = (when + offset).date().isoformat() == trading_day(account_id)
+    return {"armed": same_day, "armed_at": at, "expired": not same_day}
+
+
 def get_account_state(account_id: str) -> Optional[Dict[str, Any]]:
     with get_db() as conn:
         row = conn.execute(
@@ -478,7 +609,7 @@ def set_circuit_broken(account_id: str, broken: bool, reason: str = ""):
                WHERE account_id=?""",
             (int(broken), reason, account_id),
         )
-        today = date.today().isoformat()
+        today = trading_day(account_id)
         if broken:
             conn.execute(
                 """UPDATE daily_pnl SET circuit_broken=1
@@ -497,7 +628,7 @@ def is_circuit_broken(account_id: str) -> bool:
 
 
 def get_daily_pnl(account_id: str) -> Optional[Dict[str, Any]]:
-    today = date.today().isoformat()
+    today = trading_day(account_id)
     with get_db() as conn:
         row = conn.execute(
             "SELECT * FROM daily_pnl WHERE account_id=? AND date=?",
@@ -819,7 +950,7 @@ def mark_clone_position_failed(account_id: str, main_ticket: str):
 def is_new_day_since_break(account_id: str) -> bool:
     """True when today's daily_pnl row exists and was never circuit-broken,
     i.e. the breaker currently set was tripped on an earlier day."""
-    today = date.today().isoformat()
+    today = trading_day(account_id)
     with get_db() as conn:
         row = conn.execute(
             "SELECT circuit_broken FROM daily_pnl WHERE account_id=? AND date=?",
@@ -961,6 +1092,7 @@ def get_unacknowledged_failures(limit: int = 50) -> List[Dict[str, Any]]:
         rows = conn.execute(
             """SELECT * FROM commands
                WHERE status='FAILED' AND acknowledged_at IS NULL
+                 AND command_type != 'SYMBOL_CHECK'
                ORDER BY id DESC LIMIT ?""", (limit,)).fetchall()
         return [dict(r) for r in rows]
 
@@ -1086,6 +1218,7 @@ def get_copy_health(days: int = 7) -> Dict[str, Dict[str, Any]]:
                           AS waiting
                FROM commands
                WHERE created_at >= datetime('now', ?)
+                 AND command_type != 'SYMBOL_CHECK'
                GROUP BY account_id""", (f"-{int(days)} days",)).fetchall()
     out: Dict[str, Dict[str, Any]] = {}
     for r in rows:

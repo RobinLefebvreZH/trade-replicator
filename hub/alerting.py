@@ -9,7 +9,6 @@ Configure via environment variables:
 import logging
 import os
 import threading
-from typing import Optional
 
 import requests
 

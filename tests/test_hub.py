@@ -3,7 +3,6 @@
 Run:  python -m pytest tests -q      (or: python tests/test_hub.py)
 No MetaTrader, network or real accounts needed.
 """
-import json
 import os
 import sys
 import tempfile
@@ -45,7 +44,8 @@ os.environ["MAIN_ACCOUNT_LOGIN"] = MAIN_LOGIN
 for k in ("ALERT_TELEGRAM_TOKEN", "ALERT_WEBHOOK_URL"):
     os.environ[k] = ""
 
-import hub  # noqa: E402  (loads .env, but does not override the above)
+import hub as _bootstrap  # loads .env, but does not override the above
+assert _bootstrap
 from hub import database, main, config, news_guard  # noqa: E402
 
 ACCT = "clone_01"
@@ -79,6 +79,9 @@ class HubTest(unittest.TestCase):
         config.load_all()
         main._main_positions.clear()
         main._have_snapshot.clear()
+        database._offset_cache.clear()   # a broker offset must not leak between tests
+        with database.get_db() as conn:
+            conn.execute("DELETE FROM symbol_checks")
         self.checkin(10000.0)
 
     # --- simulated EAs --------------------------------------------------
@@ -646,11 +649,120 @@ class HubTest(unittest.TestCase):
             self.c.patch("/settings", environ_base=LOCAL, json={"PATH": "/evil"}).status_code, 400)
         os.environ.pop("NEWS_WINDOW_MINUTES", None)
 
+    # ── broker trading day ──────────────────────────────────────────────────
+    def test_trading_day_follows_the_broker_not_the_host(self):
+        """The daily limit must roll over when the broker's day does."""
+        self.c.post(f"/commands/{ACCT}/pending", environ_base=LOCAL,
+                    json={"balance": 10000.0, "equity": 10000.0, "login": CLONE_LOGIN,
+                          "server_offset_min": 180})
+        self.assertEqual(database.server_offset_minutes(ACCT), 180)
+
+        from datetime import timedelta
+        expected = (database._utcnow() + timedelta(minutes=180)).date().isoformat()
+        self.assertEqual(database.trading_day(ACCT), expected)
+
+        # A host in a different zone must not change the answer.
+        database._offset_cache.clear()
+        self.assertEqual(database.trading_day(ACCT), expected)
+
+    def test_daily_row_is_keyed_on_the_broker_day(self):
+        with database.get_db() as conn:
+            conn.execute("DELETE FROM daily_pnl")
+        self.checkin(balance=10000.0, equity=10000.0)
+        row = database.get_daily_pnl(ACCT)
+        self.assertIsNotNone(row)
+        self.assertEqual(row["date"], database.trading_day(ACCT))
+
+    # ── live account arming ─────────────────────────────────────────────────
+    def _make_live(self):
+        r = self.c.put(f"/accounts/{ACCT}", environ_base=LOCAL,
+                       json={"login": CLONE_LOGIN, "live": True, "risk_pct": 1.0,
+                             "platform": "MT5", "enabled": True})
+        self.assertEqual(r.status_code, 200)
+
+    def test_live_account_copies_nothing_until_armed(self):
+        self._make_live()
+        self.checkin()
+        self.open_main(pos="7001")
+        self.assertEqual(self.checkin(), [],
+                         "an unarmed live account must receive no commands")
+
+    def test_arming_needs_the_login_typed_back(self):
+        self._make_live()
+        bad = self.c.post(f"/accounts/{ACCT}/arm", environ_base=LOCAL,
+                          json={"confirm_login": "12345"})
+        self.assertEqual(bad.status_code, 400)
+        self.assertFalse(database.armed_state(ACCT)["armed"])
+
+        ok = self.c.post(f"/accounts/{ACCT}/arm", environ_base=LOCAL,
+                         json={"confirm_login": CLONE_LOGIN})
+        self.assertEqual(ok.status_code, 200)
+        self.assertTrue(database.armed_state(ACCT)["armed"])
+
+    def test_armed_live_account_copies_then_disarms(self):
+        self._make_live()
+        self.c.post(f"/accounts/{ACCT}/arm", environ_base=LOCAL,
+                    json={"confirm_login": CLONE_LOGIN})
+        self.checkin()
+        self.open_main(pos="7002")
+        self.assertEqual(len(self.checkin()), 1)
+
+        self.c.post(f"/accounts/{ACCT}/arm", environ_base=LOCAL, json={"disarm": True})
+        self.open_main(pos="7003")
+        self.assertEqual(self.checkin(), [])
+
+    def test_arming_lapses_with_the_trading_day(self):
+        self._make_live()
+        self.c.post(f"/accounts/{ACCT}/arm", environ_base=LOCAL,
+                    json={"confirm_login": CLONE_LOGIN})
+        with database.get_db() as conn:          # armed two days ago
+            conn.execute("UPDATE account_state SET armed_at=datetime('now','-2 days') "
+                         "WHERE account_id=?", (ACCT,))
+        state = database.armed_state(ACCT)
+        self.assertFalse(state["armed"])
+        self.assertTrue(state["expired"])
+
+    def test_demo_accounts_need_no_arming(self):
+        self.checkin()
+        self.open_main(pos="7004")
+        self.assertEqual(len(self.checkin()), 1)
+
+    # ── symbol pre-flight ───────────────────────────────────────────────────
+    def test_preflight_asks_the_executor_and_stores_the_answer(self):
+        self.checkin()
+        self.open_main(pos="7005")
+        for cmd in self.checkin():
+            self.report(cmd["id"])
+
+        r = self.c.post(f"/accounts/{ACCT}/preflight", environ_base=LOCAL, json={})
+        self.assertEqual(r.status_code, 202)
+        body = r.get_json()
+        self.assertIn("EURUSD", body["symbols"])
+
+        queued = [c for c in self.checkin() if c["type"] == "SYMBOL_CHECK"]
+        self.assertEqual(len(queued), 1)
+        self.assertEqual(queued[0]["symbols"], body["symbols"])
+
+        self.c.post(f"/commands/{queued[0]['id']}/result", environ_base=LOCAL, json={
+            "status": "FAILED", "account_id": ACCT, "clone_ticket": "", "volume": 0.0,
+            "symbols": {"EURUSD": False}, "message": "1 of 1 symbol(s) missing"})
+
+        check = self.c.get(f"/accounts/{ACCT}/check", environ_base=LOCAL).get_json()
+        self.assertEqual(check["symbol_check"]["symbols"], {"EURUSD": False})
+        self.assertTrue(any("does not offer" in p for p in check["problems"]))
+
+    def test_preflight_without_symbols_is_refused(self):
+        with database.get_db() as conn:
+            conn.execute("DELETE FROM signals")
+        r = self.c.post(f"/accounts/{ACCT}/preflight", environ_base=LOCAL, json={})
+        self.assertEqual(r.status_code, 400)
+
     def test_dashboard_served(self):
         r = self.c.get("/", environ_base=LOCAL)
         self.assertEqual(r.status_code, 200)
         self.assertIn(b"Copy mode", r.data)
         self.assertIn(b"Performance", r.data)   # profile drawer
+        self.assertIn(b"Arm for today", r.data)  # live-account guard
 
 
 if __name__ == "__main__":

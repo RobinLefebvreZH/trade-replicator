@@ -7,7 +7,7 @@ A self-hosted trade copier for MetaTrader 5. One **main** account is watched; ev
 - **ExecutorEA**: attaches to each clone account, polls the Hub for commands and executes them.
 - **Risk sizing**: the Hub sends a risk amount and the stop distance; the Executor converts that to lots with MT5's live tick values. A 0.10-lot trade on a 100k main account becomes whatever size risks 0.5% of the clone's own balance over the same stop.
 - **Inverse mode**: a clone can take the opposite side of every main trade, with SL and TP mirrored around the entry. Switchable per account while running; open positions keep the side they were opened with.
-- **Safety rails**: kill switch, per-account daily-loss circuit breaker, a news guard around high-impact events, retry with backoff, and reconciliation that flags drift between main and clones.
+- **Safety rails**: kill switch, per-account daily-loss circuit breaker measured on the broker's trading day, a live-account arming step, a news guard around high-impact events, retry with backoff, and reconciliation that flags drift between main and clones.
 - **Track record**: every close reports its realised profit, swap and commission, so the Hub keeps a real trade history: net P&L, win rate, profit factor, expectancy, average R, drawdown, by period, month and account: exportable as CSV or JSON, or printable as a one-page PDF to show someone.
 - **Dashboard**: a status bar that answers "is copying working right now?", the positions mirrored at this moment with any drift flagged, per-account cards and controls, an equity curve, and one activity timeline pairing each main event with what every account did about it: including copy latency. Failed commands stay pinned until dismissed, and an Executor in dry run is labelled everywhere.
 
@@ -57,7 +57,11 @@ trade-replicator/
 | Rail | What it does |
 |---|---|
 | Kill switch | Dashboard button, or `touch data/KILL_SWITCH`. New signals stop being executed; nothing already open is touched |
-| Daily loss limit | Per account, as a percent of the day's starting balance. Trips the account for the rest of the day, clears itself the next day |
+| Daily loss limit | Per account, against the day's starting **equity**, which is what a prop firm's daily rule measures and differs from balance when a position is carried overnight. Trips the account for the rest of the day, clears itself the next day |
+| Concurrent risk cap | `max_concurrent_risk_pct` refuses a copy that would put more than that share of the balance at risk across open copies at once. `risk_pct` caps one trade; this caps them together |
+| Broker trading day | Every daily figure is keyed on the broker's date, not the Hub machine's. Each EA reports its server's UTC offset at check-in, so the limit rolls over when the broker's day does |
+| Live-account arming | An account marked **real money** copies nothing until its login is typed back in the dashboard, and the arming lapses at the end of the broker's trading day |
+| Symbol pre-flight | "Check symbols" asks the Executor whether its broker offers each symbol the main account trades, before a trade depends on it |
 | News guard | ±5 min around high-impact calendar events: new opens on affected pairs are blocked and clone take-profits are removed, then restored |
 | Wrong-account guards | The Hub only accepts signals from the configured main login, and only serves commands to an Executor on that account's own login. Both EAs refuse to start on the wrong login |
 | Netting guard | The Executor refuses to run on a netting account, where per-copy tracking cannot work |
@@ -109,7 +113,7 @@ Hub's record, so do it on purpose.
 
 | EA | Input | Meaning |
 |---|---|---|
-| Both | `InpHubURL` / `InpHubBaseURL` | Where the Hub listens. `127.0.0.1:5001` by default |
+| Both | `InpHubURL` / `InpHubBaseURL` | Where the Hub listens. `127.0.0.1:5001` by default; the dashboard prints the address actually in use |
 | Both | `InpHubToken` | Only needed when the Hub runs on another machine |
 | WatcherEA | `InpMainLogin` | Refuse to start on any other login (0 = no check) |
 | WatcherEA | `InpReconcileEveryMin` | How often the full position snapshot is re-sent |
@@ -135,7 +139,14 @@ across open copies, and the copy mode. Under "Symbol names at this broker" you
 can map a symbol one to one, as `EURUSD=EURUSD.a`, which is the usual reason a
 copy fails at a new broker. "Edit" changes any of those, "Remove" takes two
 clicks, and "Test connection" reports whether an Executor is really checked in,
-its version, its login, and whether it is in dry run.
+its version, its login, whether it is in dry run, and the broker day its limits
+are keyed on. "Check symbols" asks that Executor whether its broker offers the
+symbols the main account trades, which is the cheapest way to catch a suffix
+mismatch before a trade depends on it.
+
+An account set to **real money** carries one extra step: it copies nothing
+until you type its login into the card and arm it, and the arming lapses at the
+end of the broker's trading day. Demo accounts are unaffected.
 
 Alerts, timings and the news window are editable in the app too, under the
 profile icon, Settings. They are written to `.env`; the ones that are read once
@@ -153,11 +164,71 @@ Edits are written to `config/accounts.yaml`, with the previous version kept as
 preserved. The Hub reloads the file immediately, so the next signal uses the new
 settings, and nothing needs restarting.
 
+## Tested
+
+`python tests/test_hub.py` runs 56 end-to-end tests against a real Flask test
+client and a throwaway SQLite database. No MetaTrader, no network, about one
+second. They cover:
+
+| Area | What is asserted |
+|---|---|
+| Sizing | Risk amount from balance and stop distance, lot bounds, fallback sizing when the main trade has no stop, risk filled in when the balance was unknown at signal time |
+| Idempotency | A replayed `event_id` creates no second command; a re-sent result does not double-count |
+| Wrong account | Signals from a clone login are refused; an Executor on the wrong login gets nothing |
+| Circuit breaker | Trips on the daily limit, measured from starting equity, and clears on the next broker day |
+| Concurrent risk | A copy that would push total open risk past the cap is refused, and allowed again once a copy closes |
+| Live arming | An unarmed live account receives nothing, arming needs the login typed back, arming lapses with the trading day, demo accounts are unaffected |
+| Broker day | The trading day follows the EA's reported server offset, not the host clock |
+| Symbol pre-flight | The check is queued, answered, stored, and surfaced as a problem on the card |
+| Inverse mode | Side, SL and TP mirrored around entry; limit orders become stops |
+| News guard | Opens blocked and take-profits removed inside the window, restored after |
+| Retry | Retryable errors back off and retry; a cancelled command is never resurrected; non-retryable errors stop at once |
+| Config editing | Add, edit, remove and validate accounts; duplicate logins refused; the main login cannot also be a clone; settings written to `.env` with bounds |
+| Reporting | Performance by period, trade history, CSV and JSON export, activity with latency |
+
+Verified by hand as well: a live Hub driven over HTTP with two accounts, one
+demo and one marked live, through arm, copy, disarm and refuse; the dashboard
+screenshotted at 1280px and 390px with no console errors; and one real copy
+executed end to end on two MetaQuotes demo accounts, a main BUY mirrored as a
+clone SELL in inverse mode.
+
+## Known limitations
+
+- **No MetaTrader in CI.** Everything above the EA boundary is tested; the MQL5
+  side is exercised by hand on demo accounts. A compile error in an EA will not
+  be caught by the test suite.
+- **One terminal per login on macOS.** MT5 under Wine runs one login at a time,
+  so the main and clone accounts have to be switched between. Windows runs two
+  installations side by side.
+- **Hedging accounts only.** The Executor refuses to run on a netting account,
+  where one position per symbol makes per-copy tracking impossible.
+- **The Hub trusts its own machine.** Loopback requests skip the shared secret.
+  Exposing the port to a network without a tunnel is not supported.
+- **The news guard needs the internet.** If the ForexFactory calendar cannot be
+  downloaded, the guard says so loudly and trades are not protected meanwhile.
+- **Slippage is not modelled.** A copy is placed at market when the command is
+  polled, usually within a second, but the fill is whatever the clone broker
+  gives.
+- **2FA is manual.** A person must complete any broker login prompt after a
+  terminal restart; the Hub cannot do it.
+- **One main account.** Several mains publishing into one Hub is not supported.
+
+## Next steps
+
+1. Two weeks of demo running with alerts configured, reviewing every failed command.
+2. A restart test under load: kill the Hub mid-trade, confirm nothing is copied twice.
+3. Move the Hub to a Windows VPS with `install-autostart.ps1` so the terminals stay up.
+4. First real account at the smallest risk the broker allows, marked **real money**
+   so it has to be armed, left in dry run for a day before arming.
+5. Symbol pre-flight against the real broker before the first armed day.
+6. Settle the prop-firm question in writing before copying to a funded account.
+
 ## Before real money: checklist
 
 - [ ] Two weeks on demo with alerts configured, reviewing every failed command.
 - [ ] Clone accounts are **hedging**, not netting.
-- [ ] Symbol names checked against the clone broker (`symbol_suffix`, `symbol_mappings`).
+- [ ] Symbol names checked against the clone broker with **Check symbols** on the account card.
+- [ ] The account marked **real money** in the editor, so it cannot copy unarmed.
 - [ ] A restart test: kill the Hub mid-trade and confirm nothing is copied twice.
 - [ ] `risk_pct` and `daily_loss_limit_pct` set deliberately for each account.
 - [ ] At least one alert transport configured: silent failures are the dangerous kind.
@@ -181,6 +252,10 @@ settings, and nothing needs restarting.
 | anywhere | `curl 127.0.0.1:5001/accounts/<id>/check` | Is an Executor really there, and in what state |
 | anywhere | `curl -O 127.0.0.1:5001/export/trades.csv` | Every realised close as CSV |
 | anywhere | `curl 127.0.0.1:5001/reconcile` | Compare main and clone positions now |
+
+The Hub's port comes from `HUB_PORT` in `.env`. Whatever it is set to, the
+dashboard's first setup line prints the exact address to give both EAs, so a
+changed port cannot silently break them.
 
 ## Disclaimer
 

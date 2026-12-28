@@ -65,6 +65,17 @@
   .chip.ok{background:var(--ok-bg);color:var(--ok)}
   .chip.warn{background:var(--warn-bg);color:var(--warn)}
   .chip.bad{background:var(--bad-bg);color:var(--bad)}
+  .chip.live{background:#2b2b2b;color:#fff}
+  /* A real-money account should not look like the demo ones. */
+  .armbar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:10px;
+          padding:8px 10px;border-radius:6px;background:var(--bad-bg);color:var(--bad);
+          font-size:12px}
+  .armbar.on{background:var(--ok-bg);color:var(--ok)}
+  .armbar input{width:170px}
+  .armbar span{flex:1 1 180px}
+  .symrow{display:flex;flex-wrap:wrap;gap:4px;margin-top:6px}
+  .sym{font-size:11px;padding:1px 6px;border-radius:4px;background:var(--ok-bg);color:var(--ok)}
+  .sym.bad{background:var(--bad-bg);color:var(--bad)}
   .chip.info{background:var(--info-bg);color:var(--info)}
   .chip.buy{background:var(--info-bg);color:var(--buy)}
   .chip.sell{background:#fdf0e4;color:var(--sell)}
@@ -110,7 +121,8 @@
   .pbody{padding:16px}
   .empty{padding:22px 16px;color:var(--quiet);text-align:center}
 
-  .cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:14px}
+  .cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:14px;
+         align-items:start}  /* a short card should not stretch to the tallest one */
   .card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
         box-shadow:var(--shadow);padding:16px;cursor:pointer;transition:border-color .12s}
   .card:hover{border-color:var(--line-strong)}
@@ -602,11 +614,13 @@ function renderSetup() {
   const enabled = S.accounts.filter(a => a.enabled);
   const online  = enabled.filter(a => a.last_seen && agoSeconds(a.last_seen) < 90);
   const steps = [
-    [true, 'Hub running', 'This page is served by it.'],
+    [true, 'Hub running',
+     `Give both EAs <code>InpHubURL = ${location.origin}</code>, and add that
+      address under Tools, Options, Expert Advisors, Allow WebRequest.`],
     [!!S.lastSignalAt, 'WatcherEA on the main account',
      'Attach it, set <code>InpMainLogin</code>, and place or close a trade to confirm.'],
     [online.length > 0, 'ExecutorEA on a clone account',
-     'Attach it with <code>InpAccountID</code> matching <code>accounts.yaml</code>.'],
+     'Attach it with <code>InpAccountID</code> matching the account card\'s name.'],
     [online.length > 0 && !enabled.some(a => a.dry_run), 'Dry run off',
      'Leave <code>InpDryRun = true</code> until a dry run looks right, then set it to false.'],
   ];
@@ -782,6 +796,13 @@ function accountForm(a, isNew) {
           <option value="same" ${v('inverse',false) ? '' : 'selected'}>Same side</option>
           <option value="inverse" ${v('inverse',false) ? 'selected' : ''}>Inverse</option>
         </select></div>
+      <div class="field"><label for="f-live">Account type</label>
+        <select id="f-live">
+          <option value="demo" ${v('live',false) ? '' : 'selected'}>Demo</option>
+          <option value="live" ${v('live',false) ? 'selected' : ''}>Real money</option>
+        </select>
+        <span class="hint">A real account copies nothing until you arm it, every
+          trading day.</span></div>
     </div>
     <details class="advanced" ${(a.symbol_mappings && Object.keys(a.symbol_mappings).length)
       ? 'open' : ''}>
@@ -813,7 +834,8 @@ function renderCards() {
     if (editing === a.id) return `<div class="card">${accountForm(
       {...a, ...(S.raw[a.id] || {})}, false)}</div>`;
     const live = a.last_seen && agoSeconds(a.last_seen) < 90;
-    const status = a.circuit_broken ? '<span class="chip bad">circuit broken</span>'
+    const status = a.live && !a.armed ? '<span class="chip bad">live, not armed</span>'
+      : a.circuit_broken ? '<span class="chip bad">circuit broken</span>'
       : !a.enabled ? '<span class="chip">paused</span>'
       : a.dry_run  ? '<span class="chip warn">dry run</span>'
       : live       ? '<span class="chip ok">online</span>'
@@ -822,7 +844,8 @@ function renderCards() {
     return `
     <div class="card" role="button" tabindex="0" aria-selected="${a.id === S.selected}"
          onclick="selectAccount('${a.id}')" onkeypress="if(event.key==='Enter')selectAccount('${a.id}')">
-      <h3>${esc(a.id)} ${status}</h3>
+      <h3>${esc(a.id)} ${status}
+        ${a.live ? '<span class="chip live">real money</span>' : ''}</h3>
       <div class="sub">${esc(a.platform)}${a.ea_version ? ' · EA ' + esc(a.ea_version) : ''}
         ${a.last_seen ? ' · seen ' + ago(a.last_seen) : ' · never seen'}</div>
       <div class="kv">
@@ -835,6 +858,15 @@ function renderCards() {
       </div>
       <div class="health" id="health-${a.id}">${healthLine(a)}</div>
       <div class="ctrls" onclick="event.stopPropagation()">
+        ${a.live ? `<div class="armbar ${a.armed ? 'on' : ''}">
+          ${a.armed
+            ? `<span>Armed for today. Copies are going to a real account.</span>
+               <button class="btn-sm" onclick="disarm('${a.id}')">Disarm</button>`
+            : `<span>Live account, not armed. Nothing is copied until you arm it.</span>
+               <input id="arm-${a.id}" placeholder="type the login to arm"
+                      inputmode="numeric" autocomplete="off">
+               <button class="btn-sm danger" onclick="arm('${a.id}')">Arm for today</button>`}
+        </div>` : ''}
         <div class="ctrl-row">
           <span class="lbl">Copy mode</span>
           <span class="seg ${a.inverse ? 'inverse' : ''}">
@@ -856,6 +888,7 @@ function renderCards() {
             ${a.enabled ? 'Pause copying' : 'Resume copying'}</button>
           ${a.circuit_broken ? `<button class="btn-sm danger" onclick="resetCircuit('${a.id}')">Reset breaker</button>` : ''}
           <button class="btn-sm" onclick="testAccount('${a.id}')">Test connection</button>
+          <button class="btn-sm" onclick="preflight('${a.id}')">Check symbols</button>
           <span style="margin-left:auto"><button class="btn-sm quiet"
             onclick="editing='${a.id}';renderCards()">Edit</button></span>
         </div>
@@ -888,6 +921,7 @@ async function saveAccount(existingId) {
     symbol_suffix: val('f-suffix') || '',
     symbol_mappings: parseMappings(val('f-map')),
     inverse: val('f-mode') === 'inverse',
+    live: val('f-live') === 'live',
     enabled: true,
   };
   const cap = parseFloat(val('f-concurrent'));
@@ -979,13 +1013,49 @@ async function testAccount(id) {
       r.expected_login ? 'login ' + esc(r.expected_login) : null,
       r.dry_run === true ? 'dry run' : r.dry_run === false ? 'live' : null,
       r.balance != null ? n(r.balance) + ' ' + esc(r.currency || '') : null,
+      r.live ? (r.armed ? 'armed' : 'live, not armed') : null,
+      r.trading_day ? 'broker day ' + esc(r.trading_day) : null,
     ].filter(Boolean).join(' · ');
+    const sym = r.symbol_check && r.symbol_check.symbols
+      ? Object.entries(r.symbol_check.symbols)
+      : [];
     box.innerHTML = `<div class="checkout">${head} ${facts}
       ${r.problems.length ? `<ul>${r.problems.map(x => `<li>${esc(x)}</li>`).join('')}</ul>` : ''}
+      ${sym.length ? `<div class="symrow">${sym.map(([k, ok]) =>
+        `<span class="sym ${ok ? 'ok' : 'bad'}">${esc(k)}</span>`).join('')}</div>` : ''}
       </div>`;
   } catch (e) {
     box.innerHTML = `<div class="checkout"><span class="chip bad">check failed</span> ${esc(e.message)}</div>`;
   }
+}
+
+// Arming is deliberately clumsy: the login has to be typed back, and it
+// lapses with the broker's trading day.
+async function arm(id) {
+  const el = document.getElementById('arm-' + id);
+  try {
+    await api('POST', `/accounts/${id}/arm`, {confirm_login: (el && el.value || '').trim()});
+    toast(`${id} armed for today`, 'ok');
+  } catch (e) { toast(e.message, 'bad'); }
+  refresh();
+}
+async function disarm(id) {
+  try { await api('POST', `/accounts/${id}/arm`, {disarm: true});
+        toast(`${id} disarmed`, 'ok'); }
+  catch (e) { toast(e.message, 'bad'); }
+  refresh();
+}
+
+// Asks the Executor whether this broker offers the symbols the main account
+// trades. The answer lands on the next poll, so the card is re-checked after.
+async function preflight(id) {
+  const box = document.getElementById('health-' + id);
+  try {
+    const r = await api('POST', `/accounts/${id}/preflight`, {});
+    box.innerHTML = `<span class="muted">Asking the Executor about
+      ${r.symbols.length} symbol(s)...</span>`;
+    setTimeout(() => testAccount(id), 6000);
+  } catch (e) { toast(e.message, 'bad'); }
 }
 
 function selectAccount(id) { S.selected = id; renderCards(); loadChart(); }

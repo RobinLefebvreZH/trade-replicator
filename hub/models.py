@@ -1,5 +1,4 @@
 from dataclasses import dataclass, field
-from datetime import datetime
 from enum import Enum
 from typing import Optional, Dict, Any
 
@@ -64,6 +63,9 @@ class AccountConfig:
     symbol_suffix: str = ""
     symbol_mappings: Dict[str, str] = field(default_factory=dict)
     inverse: bool = False          # take the opposite side of every main trade
+    # A live account carries real money. It copies nothing until a human arms
+    # it for the current trading day by typing its login in the dashboard.
+    live: bool = False
     login: str = ""                # MT5 login number this clone must run on
     # Runtime state: filled from DB
     current_balance: Optional[float] = None

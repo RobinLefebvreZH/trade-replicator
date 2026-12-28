@@ -20,7 +20,7 @@
 #property description "Clone account trade executor. Polls Hub for commands."
 #property strict
 
-#define EA_VERSION "1.50"
+#define EA_VERSION "1.60"
 
 #include <Trade\Trade.mqh>
 #include <Trade\PositionInfo.mqh>
@@ -151,12 +151,18 @@ void PollHub()
 
     // dry_run travels with every check-in: an Executor that only logs looks
     // exactly like one that trades, and the dashboard has to be able to say so.
+    // How far this broker's clock runs ahead of UTC. The Hub keys the daily
+    // loss limit on the broker's day, not on the day of whatever machine it
+    // runs on, so it has to be told what that offset is.
+    int serverOffsetMin = (int)MathRound((double)(TimeTradeServer() - TimeGMT()) / 60.0);
+
     string body = StringFormat(
         "{\"balance\":%.2f,\"equity\":%.2f,\"account_id\":\"%s\",\"currency\":\"%s\","
-        "\"login\":%I64d,\"dry_run\":%s,\"ea_version\":\"%s\"}",
+        "\"login\":%I64d,\"dry_run\":%s,\"ea_version\":\"%s\","
+        "\"server_offset_min\":%d}",
         balance, equity, InpAccountID,
         AccountInfoString(ACCOUNT_CURRENCY), AccountInfoInteger(ACCOUNT_LOGIN),
-        InpDryRun ? "true" : "false", EA_VERSION
+        InpDryRun ? "true" : "false", EA_VERSION, serverOffsetMin
     );
 
     string url = InpHubBaseURL + "/commands/" + InpAccountID + "/pending";
@@ -296,6 +302,15 @@ void DispatchCommand(const string j)
         volume = acctMaxLot;
     }
 
+    // A SYMBOL_CHECK places no order: it answers whether this broker offers
+    // each symbol under the name the Hub would send, which is the usual reason
+    // copies fail at a new broker.
+    if(cmdType == "SYMBOL_CHECK")
+    {
+        DoSymbolCheck(cmdId, j);
+        return;
+    }
+
     double acctMinLot = ParseDbl(j, "min_lot");
     if(acctMinLot > 0.0 && volume > 0.0 && volume < acctMinLot &&
        (cmdType == "OPEN" || cmdType == "PENDING_PLACE"))
@@ -341,6 +356,68 @@ void DispatchCommand(const string j)
     else if(cmdType == "PARTIAL_CLOSE")                 executedVolume = closeVolume;
 
     ReportResult(cmdId, success, cloneTicket, resultMsg, executedVolume);
+}
+
+//+------------------------------------------------------------------+
+//| Answer a SYMBOL_CHECK: can this account trade these symbols?     |
+//+------------------------------------------------------------------+
+void DoSymbolCheck(long cmdId, string j)
+{
+    string list = ParseStrArray(j, "symbols");
+    string names[];
+    int n = StringSplit(list, StringGetCharacter(",", 0), names);
+
+    string map = "";
+    int missing = 0;
+    for(int i = 0; i < n; i++)
+    {
+        string name = names[i];
+        StringTrimLeft(name);
+        StringTrimRight(name);
+        if(StringLen(name) == 0) continue;
+
+        bool ok = SymbolSelect(name, true);
+        if(ok)
+        {
+            // Selecting succeeds for a name the server knows but does not
+            // quote. A symbol with no tick size cannot be traded.
+            double step = SymbolInfoDouble(name, SYMBOL_VOLUME_STEP);
+            ok = (step > 0.0);
+        }
+        if(!ok) missing++;
+        if(StringLen(map) > 0) map += ",";
+        map += "\"" + name + "\":" + (ok ? "true" : "false");
+    }
+
+    string msg = (missing == 0)
+        ? "All " + IntegerToString(n) + " symbol(s) available"
+        : IntegerToString(missing) + " of " + IntegerToString(n) + " symbol(s) missing";
+
+    // The check itself succeeded even when symbols are missing: the verdict
+    // travels in the map, and a diagnostic must not look like a failed copy.
+    ReportSymbolCheck(cmdId, map, msg, true);
+}
+
+//+------------------------------------------------------------------+
+//| Report a symbol check back to the Hub                            |
+//+------------------------------------------------------------------+
+void ReportSymbolCheck(long cmdId, string map, string msg, bool ok)
+{
+    string url = InpHubBaseURL + "/commands/" + IntegerToString(cmdId) + "/result";
+    string payload = StringFormat(
+        "{\"status\":\"%s\",\"clone_ticket\":\"\",\"account_id\":\"%s\","
+        "\"volume\":0.00,\"symbols\":{%s},\"message\":\"%s\"}",
+        ok ? "SUCCESS" : "FAILED", InpAccountID, map, EscapeJson(msg)
+    );
+
+    char  post[];
+    char  resp[];
+    string respHeaders;
+    int    len = StringLen(payload);
+    ArrayResize(post, len);
+    StringToCharArray(payload, post, 0, len, CP_UTF8);
+    WebRequest("POST", url, Headers(), InpHTTPTimeoutMs, post, resp, respHeaders);
+    Print("ExecutorEA: symbol check: ", msg);
 }
 
 //+------------------------------------------------------------------+
@@ -961,6 +1038,25 @@ double ParseDbl(const string json, const string key)
 long ParseLong(const string json, const string key)
 {
     return (long)ParseDbl(json, key);
+}
+
+//+------------------------------------------------------------------+
+//| Read a JSON array of strings as one comma-separated string       |
+//+------------------------------------------------------------------+
+string ParseStrArray(string json, string key)
+{
+    string search = "\"" + key + "\":[";
+    int pos = StringFind(json, search);
+    if(pos < 0) return "";
+
+    int start = pos + StringLen(search);
+    int end   = StringFind(json, "]", start);
+    if(end < 0) return "";
+
+    string body = StringSubstr(json, start, end - start);
+    StringReplace(body, "\"", "");
+    StringReplace(body, " ", "");
+    return body;
 }
 
 string ParseStr(const string json, const string key)

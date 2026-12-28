@@ -3,9 +3,9 @@
 # All monetary values are in the account's base currency (typically USD).
 # risk_pct: percentage of current balance to risk per trade
 # daily_loss_limit_pct: circuit breaker: disables account for the rest of the
-#   day if daily floating loss exceeds this % of starting balance
+#   day if daily floating loss exceeds this % of the broker day's starting equity
 # symbol_suffix / symbol_prefix / symbol_mappings: applied to remap main-account
-#   symbols to this broker's naming (e.g. "EURUSD" → "EURUSD.a")
+#   symbols to this broker's naming, for example EURUSD to EURUSD.a
 # ---------------------------------------------------------------------------
 
 accounts:
@@ -22,6 +22,10 @@ accounts:
     login: 00000000          # ExecutorEA refuses to act on any other login
     enabled: true
     inverse: false           # true = take the opposite side of every main trade
+
+    # Real money. An account marked live copies nothing until it is armed in
+    # the dashboard, and the arming lapses at the end of the broker's day.
+    live: false
     risk_pct: 0.5            # percent of THIS account's balance per trade
     max_lot: 5.0
     min_lot: 0.01

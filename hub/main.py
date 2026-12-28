@@ -37,8 +37,8 @@ from . import alerting, database, news_guard, reconciler
 from .adapters import mt5_adapter
 from . import config as config_module
 from .config import (ConfigError, apply_account_override, get_account,
-                     get_all_accounts, load_all)
-from .models import AccountConfig, TradeSignal
+                     get_all_accounts, load_all, resolve_symbol)
+from .models import TradeSignal
 
 # ---------------------------------------------------------------------------
 # Logging
@@ -542,6 +542,7 @@ def get_pending_commands(account_id: str):
             body.get("currency"),
             dry_run=body.get("dry_run"),
             ea_version=body.get("ea_version"),
+            server_offset_min=body.get("server_offset_min"),
         )
         database.record_equity_point(account_id, float(balance), float(equity))
 
@@ -594,6 +595,11 @@ def command_result(cmd_id: int):
         filled_volume = float(filled_volume) if filled_volume is not None else None
     except (TypeError, ValueError):
         filled_volume = None
+
+    # A SYMBOL_CHECK carries no trade: its answer is a map of symbol to whether
+    # the broker offers it, which the account card reads.
+    if body.get("symbols") is not None and account_id:
+        database.record_symbol_check(account_id, body.get("symbols") or {})
 
     database.update_command_result(cmd_id, status, clone_ticket or None, message)
 
@@ -659,7 +665,6 @@ def command_result(cmd_id: int):
         log.error(
             "Command %d FAILED on account %s: %s", cmd_id, account_id, message
         )
-        account = get_account(account_id)
         retry_count = 0
         with database.get_db() as conn:
             row = conn.execute(
@@ -716,6 +721,9 @@ def status():
             "circuit_broken": bool(state.get("circuit_broken")),
             "broken_reason":  state.get("broken_reason"),
             "daily_pnl_pct":  pnl.get("current_pnl_pct"),
+            "live":           a.live,
+            "armed":          database.armed_state(a.id)["armed"] if a.live else None,
+            "trading_day":    database.trading_day(a.id),
         })
 
     health = database.get_copy_health()
@@ -740,7 +748,6 @@ def list_accounts():
     for acct_id, cfg in config_module.all_accounts_raw().items():
         raw[acct_id] = dict(cfg)
     main_login = config_module.get_main_login()
-    seen = database.get_account_state("__main__") or {}
     return jsonify({
         "accounts": raw,
         "main": {
@@ -876,10 +883,26 @@ def check_account(account_id: str):
         problems.append("The kill switch is on, so no account is being copied to.")
     if health.get("failed"):
         problems.append(f"{health['failed']} command(s) failed in the last 7 days.")
+    armed = database.armed_state(account_id)
+    if account.live and not armed["armed"]:
+        problems.append("This account is marked live and is not armed, so "
+                        "nothing will be copied to it today.")
+
+    symbols = database.get_symbol_check(account_id)
+    missing = [s for s, ok in (symbols.get("symbols") or {}).items() if not ok]
+    if missing:
+        problems.append("Symbols the broker does not offer under these names: "
+                        + ", ".join(sorted(missing)))
 
     return jsonify({
         "account_id":     account_id,
         "ok":             checked_in and not problems,
+        "live":           account.live,
+        "armed":          armed["armed"],
+        "armed_at":       armed["armed_at"],
+        "server_offset_min": state.get("server_offset_min"),
+        "trading_day":    database.trading_day(account_id),
+        "symbol_check":   symbols,
         "checked_in":     checked_in,
         "seconds_ago":    None if seconds is None else int(seconds),
         "expected_login": account.login,
@@ -891,6 +914,64 @@ def check_account(account_id: str):
         "health":         health,
         "problems":       problems,
     }), 200
+
+
+@app.route("/accounts/<account_id>/arm", methods=["POST"])
+def arm_account_route(account_id: str):
+    """Arm a live account for the broker's current trading day.
+
+    The login has to be typed back, so arming is a deliberate act and not a
+    button that can be hit by accident. Arming lapses with the trading day.
+    """
+    account = get_account(account_id)
+    if not account:
+        return jsonify({"error": f"Unknown account: {account_id}"}), 404
+
+    body = request.get_json(force=True, silent=True) or {}
+    if body.get("disarm"):
+        database.arm_account(account_id, False)
+        log.warning("[%s] Disarmed by the dashboard.", account_id)
+        return jsonify({"ok": True, **database.armed_state(account_id)}), 200
+
+    typed = str(body.get("confirm_login", "")).strip()
+    if not typed or typed != str(account.login):
+        return jsonify({"error": "Type this account's login exactly to arm it."}), 400
+
+    database.arm_account(account_id, True)
+    log.warning("[%s] ARMED for %s (login %s).",
+                account_id, database.trading_day(account_id), account.login)
+    alerting.alert(f"{account_id} armed for live copying ({database.trading_day(account_id)}).",
+                   level="WARN")
+    return jsonify({"ok": True, **database.armed_state(account_id)}), 200
+
+
+@app.route("/accounts/<account_id>/preflight", methods=["POST"])
+def preflight(account_id: str):
+    """Ask the Executor whether it can trade the symbols the main account uses.
+
+    A broker that calls it EURUSD.pro will fail every copy of EURUSD, and the
+    cheapest time to find that out is before the first trade rather than after.
+    """
+    account = get_account(account_id)
+    if not account:
+        return jsonify({"error": f"Unknown account: {account_id}"}), 404
+
+    body = request.get_json(force=True, silent=True) or {}
+    symbols = body.get("symbols") or database.recent_main_symbols()
+    if not symbols:
+        return jsonify({"error": "No symbols to check yet. Name them, or let "
+                                 "the main account trade once."}), 400
+
+    mapped = sorted({resolve_symbol(s, account) for s in symbols})
+    cmd_id = database.insert_command(
+        signal_id=None,
+        account_id=account_id,
+        platform="MT5",
+        command_type="SYMBOL_CHECK",
+        payload={"symbols": mapped},
+    )
+    return jsonify({"ok": True, "command_id": cmd_id, "symbols": mapped,
+                    "note": "The Executor answers on its next poll."}), 202
 
 
 @app.route("/accounts/<account_id>", methods=["PATCH"])
