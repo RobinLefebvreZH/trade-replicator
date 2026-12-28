@@ -66,6 +66,12 @@
   .chip.warn{background:var(--warn-bg);color:var(--warn)}
   .chip.bad{background:var(--bad-bg);color:var(--bad)}
   .chip.live{background:#2b2b2b;color:#fff}
+  .setgroup{margin-bottom:22px}
+  .setgroup h2{font-size:13px;margin:0 0 8px}
+  .setgroup .field{margin-bottom:10px;max-width:340px}
+  ul.plain{margin:0;padding-left:18px;color:var(--mid);font-size:12px;line-height:1.7}
+  .auditlist{max-height:320px;overflow:auto;border:1px solid var(--line);border-radius:6px}
+  .auditlist .ev:nth-child(odd){background:var(--bg)}
   /* A real-money account should not look like the demo ones. */
   .armbar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:10px;
           padding:8px 10px;border-radius:6px;background:var(--bad-bg);color:var(--bad);
@@ -430,6 +436,7 @@
     <button id="tab-performance" aria-selected="true" onclick="showTab('performance')">Performance</button>
     <button id="tab-documents"   aria-selected="false" onclick="showTab('documents')">Documents</button>
     <button id="tab-settings"    aria-selected="false" onclick="showTab('settings')">Settings</button>
+    <button id="tab-security"    aria-selected="false" onclick="showTab('security')">Security</button>
     <button id="tab-about"       aria-selected="false" onclick="showTab('about')">System</button>
   </div>
   <div class="dbody">
@@ -487,6 +494,40 @@
       <div class="form-actions">
         <button class="primary" onclick="saveSettings()">Save settings</button>
         <button class="quiet" onclick="loadSettings()">Reload</button>
+      </div>
+    </div>
+
+    <div class="dsec" id="sec-security">
+      <div class="setgroup">
+        <h2>Dashboard password</h2>
+        <p class="muted" id="pw-state">Checking...</p>
+        <div class="field"><label for="pw-current">Current password</label>
+          <input id="pw-current" type="password" autocomplete="current-password"></div>
+        <div class="field"><label for="pw-new">New password</label>
+          <input id="pw-new" type="password" autocomplete="new-password"
+                 placeholder="at least 10 characters"></div>
+        <div class="form-actions">
+          <button class="primary" onclick="setPassword()">Save password</button>
+          <button class="quiet" onclick="signOut()">Sign out</button>
+        </div>
+      </div>
+
+      <div class="setgroup">
+        <h2>What this protects, and what it does not</h2>
+        <ul class="plain">
+          <li>Writes from another website are refused, so a page you visit cannot
+              arm an account behind your back.</li>
+          <li>Requests for any other host name are refused, which blocks DNS rebinding.</li>
+          <li>Config, environment and database files are owner-only.</li>
+          <li>It does not protect against someone with an account on this machine,
+              and there is no encryption on the wire without a tunnel or a proxy.</li>
+        </ul>
+      </div>
+
+      <div class="setgroup">
+        <h2>Audit trail</h2>
+        <p class="muted">Every act that moves money, risk or access. Append-only.</p>
+        <div id="audit-list" class="auditlist">Loading...</div>
       </div>
     </div>
 
@@ -1316,12 +1357,58 @@ function closeDrawer() {
 addEventListener('keydown', e => { if (e.key === 'Escape') closeDrawer(); });
 
 function showTab(name) {
-  ['performance','documents','settings','about'].forEach(t => {
+  ['performance','documents','settings','security','about'].forEach(t => {
     document.getElementById('sec-' + t).classList.toggle('on', t === name);
     document.getElementById('tab-' + t).setAttribute('aria-selected', String(t === name));
   });
   if (name === 'about') renderAbout();
   if (name === 'settings') loadSettings();
+  if (name === 'security') loadSecurity();
+}
+
+// ── security ────────────────────────────────────────────────────────────────
+async function loadSecurity() {
+  try {
+    const st = await api('GET', '/auth/status');
+    document.getElementById('pw-state').textContent = st.password_set
+      ? 'A password is set. Changing it needs the current one.'
+      : 'No password is set. Anyone who can reach this page can control copying.';
+    document.getElementById('pw-current').parentElement.style.display =
+      st.password_set ? '' : 'none';
+  } catch (e) { document.getElementById('pw-state').textContent = e.message; }
+
+  try {
+    const a = await api('GET', '/audit?limit=100');
+    const box = document.getElementById('audit-list');
+    box.innerHTML = a.entries.length
+      ? a.entries.map(e => `<div class="ev"><div class="line">
+          <span class="time">${clock(e.at)}</span>
+          <span class="what">${esc(e.action)}${e.target ? ' · ' + esc(e.target) : ''}</span>
+          <span class="msg muted">${esc(e.detail || '')}</span>
+          <span class="tail muted">${esc(e.address || '')}</span>
+        </div></div>`).join('')
+      : '<p class="muted">Nothing recorded yet.</p>';
+  } catch (e) {
+    document.getElementById('audit-list').textContent = e.message;
+  }
+}
+
+async function setPassword() {
+  const body = {password: (document.getElementById('pw-new').value || '')};
+  const cur = document.getElementById('pw-current').value;
+  if (cur) body.current = cur;
+  try {
+    await api('POST', '/auth/password', body);
+    toast('Password saved', 'ok');
+    document.getElementById('pw-new').value = '';
+    document.getElementById('pw-current').value = '';
+    loadSecurity();
+  } catch (e) { toast(e.message, 'bad'); }
+}
+
+async function signOut() {
+  try { await api('POST', '/auth/logout'); } catch (_) {}
+  location.href = '/';
 }
 
 document.querySelectorAll('#periods button').forEach(b => b.onclick = () => {

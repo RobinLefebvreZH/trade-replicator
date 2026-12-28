@@ -166,17 +166,47 @@ def _read_raw() -> Dict[str, Any]:
     return raw
 
 
+def _private(path) -> None:
+    """Owner-only. accounts.yaml and .env hold logins and secrets, and the
+    default umask would leave them readable by every user on a shared box."""
+    try:
+        os.chmod(path, 0o600)
+    except OSError:                        # Windows, or a filesystem without modes
+        pass
+
+
+def secure_existing_files() -> list:
+    """Tighten files that already exist, not only the ones we write.
+
+    A config copied in by hand, or created before this existed, would keep the
+    umask's permissions forever otherwise.
+    """
+    fixed = []
+    for path in (_accounts_path(), _accounts_path().with_suffix(".yaml.bak"),
+                 _env_path()):
+        try:
+            if path.exists() and (path.stat().st_mode & 0o077):
+                _private(path)
+                fixed.append(str(path))
+        except OSError:
+            pass
+    return fixed
+
+
 def _write_raw(raw: Dict[str, Any]):
     """Write accounts.yaml, keeping the previous version beside it."""
     path = _accounts_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.exists():
         shutil.copyfile(path, path.with_suffix(".yaml.bak"))
+        _private(path.with_suffix(".yaml.bak"))
     body = yaml.safe_dump(raw, sort_keys=False, default_flow_style=False,
                           allow_unicode=True)
     tmp = path.with_suffix(".yaml.tmp")
     tmp.write_text(_HEADER + "\n" + body)
+    _private(tmp)
     tmp.replace(path)                     # replace in one step, never half a file
+    _private(path)
     load_all()
 
 
@@ -329,6 +359,17 @@ def get_settings() -> Dict[str, Any]:
     return out
 
 
+# Written by the Hub itself, never offered in the settings form: a password
+# hash and a cookie signing key are not things to type into a text box.
+INTERNAL_SETTINGS = ("HUB_PASSWORD_HASH", "HUB_SECRET_KEY")
+
+
+def set_internal(key: str, value: str):
+    if key not in INTERNAL_SETTINGS:
+        raise ConfigError(f"{key} is not an internal setting.")
+    _write_env(key, value)
+
+
 def set_settings(values: Dict[str, Any]) -> List[str]:
     """Write the given settings into .env. Returns the keys that changed."""
     changed = []
@@ -364,4 +405,5 @@ def _write_env(key: str, value: str):
     if not written:
         out.append(f"{key}={value}")
     path.write_text("\n".join(out) + "\n")
+    _private(path)
     os.environ[key] = value

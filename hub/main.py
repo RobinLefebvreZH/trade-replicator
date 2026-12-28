@@ -16,13 +16,16 @@ Run:  python -m hub.main
 
 import csv
 import io
+import hashlib
+import hmac
 import json
 import logging
 import os
 import sqlite3
+import secrets
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
 
@@ -31,7 +34,7 @@ def _utcnow():
     return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
-from flask import Flask, Response, jsonify, request
+from flask import (Flask, Response, jsonify, redirect, request, session)
 
 from . import alerting, database, news_guard, reconciler
 from .adapters import mt5_adapter
@@ -475,15 +478,181 @@ app = Flask(__name__)
 app.json.compact = True
 app.json.sort_keys = False
 
+# The session cookie is what proves a person signed in, so it is signed with a
+# key that survives restarts (otherwise every restart signs everyone out) and
+# carries the flags that keep other sites from sending it.
+def _session_key() -> str:
+    """A signing key that outlives a restart, created once and kept in .env.
+
+    Without a stable key every restart would invalidate every session, and
+    people would learn to ignore being signed out.
+    """
+    key = os.getenv("HUB_SECRET_KEY", "").strip()
+    if key:
+        return key
+    key = secrets.token_hex(32)
+    try:
+        config_module.set_internal("HUB_SECRET_KEY", key)
+    except Exception as exc:              # read-only disk: sessions last until restart
+        log.warning("Could not store the session key (%s): sessions will end "
+                    "when the Hub restarts.", exc)
+    return key
+
+
+app.secret_key = _session_key()
+app.config.update(
+    SESSION_COOKIE_HTTPONLY=True,     # unreadable from JavaScript
+    SESSION_COOKIE_SAMESITE="Strict", # never sent on a cross-site request
+    SESSION_COOKIE_NAME="tr_session",
+    PERMANENT_SESSION_LIFETIME=timedelta(days=int(os.getenv("HUB_SESSION_DAYS", "7"))),
+)
+
 # Shared-secret auth. Loopback callers (EAs and dashboard on the same machine)
 # are always allowed; anything else must send the token. Without this, anyone
 # who could reach the port could inject trades or flip the kill switch.
 _AUTH_TOKEN = os.getenv("HUB_AUTH_TOKEN", "").strip()
 _LOOPBACK = {"127.0.0.1", "::1", "localhost"}
 
+# Loopback is not private. Any page the browser loads can POST to
+# 127.0.0.1 without ever seeing the reply, which is enough to arm a live
+# account or clear the kill switch. Two cheap headers stop that:
+#   Origin / Sec-Fetch-Site  : present on every browser request, absent on the
+#                              EAs' WebRequest calls, so a cross-site write is
+#                              identifiable and refused.
+#   Host                     : pinned to names that mean this machine, which
+#                              stops DNS rebinding (a hostile domain pointed at
+#                              127.0.0.1 so its page becomes same-origin).
+_WRITE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+
+# Endpoints the EAs call. They authenticate by token or loopback, never by a
+# session, so a dashboard password must not lock the copier out of its own Hub.
+_EA_PATHS = ("/signal", "/commands/")
+# Reachable without being signed in, so there is a way to sign in at all.
+_OPEN_PATHS = ("/auth/", "/favicon.ico")
+_ALLOWED_HOSTS = {h.strip().lower() for h in
+                  os.getenv("HUB_ALLOWED_HOSTS", "").split(",") if h.strip()}
+# Bodies are small JSON documents; anything larger is a mistake or an attack.
+_MAX_BODY = int(os.getenv("HUB_MAX_BODY_BYTES", "262144"))
+
+# Requests per address per minute. An Executor polls a few times a second at
+# worst; a loop hammering the Hub looks nothing like that.
+_RATE_LIMIT = int(os.getenv("HUB_RATE_LIMIT_PER_MIN", "900"))
+_rate: dict = {}
+_rate_lock = threading.Lock()
+
+
+def _rate_limited(addr: str) -> bool:
+    if _RATE_LIMIT <= 0:
+        return False
+    now = time.time()
+    with _rate_lock:
+        hits = [t for t in _rate.get(addr, []) if now - t < 60]
+        if len(hits) >= _RATE_LIMIT:
+            _rate[addr] = hits
+            return True
+        hits.append(now)
+        _rate[addr] = hits
+        return False
+
+
+# ---------------------------------------------------------------------------
+# Who is allowed to drive the dashboard
+# ---------------------------------------------------------------------------
+# A password is optional: on a laptop the machine itself is the boundary. Once
+# one is set, every dashboard route needs a signed session cookie, and the EA
+# endpoints keep working on their token so the copier never locks itself out.
+_PW_HASH_KEY = "HUB_PASSWORD_HASH"
+_SCRYPT = dict(n=16384, r=8, p=1, dklen=32)
+
+
+def _password_is_set() -> bool:
+    return bool(os.getenv(_PW_HASH_KEY, "").strip())
+
+
+def _hash_password(password: str, salt: bytes = b"") -> str:
+    salt = salt or secrets.token_bytes(16)
+    dk = hashlib.scrypt(password.encode("utf-8"), salt=salt, **_SCRYPT)
+    return "scrypt$" + salt.hex() + "$" + dk.hex()
+
+
+def _password_matches(password: str) -> bool:
+    stored = os.getenv(_PW_HASH_KEY, "").strip()
+    try:
+        scheme, salt_hex, want = stored.split("$")
+        if scheme != "scrypt":
+            return False
+        got = hashlib.scrypt(password.encode("utf-8"),
+                             salt=bytes.fromhex(salt_hex), **_SCRYPT)
+        return hmac.compare_digest(got.hex(), want)
+    except (ValueError, AttributeError):
+        return False
+
+
+def _signed_in() -> bool:
+    return bool(session.get("signed_in"))
+
+
+def _host_allowed(host_header: str) -> bool:
+    """True when the Host header names this machine, or an allowed name."""
+    host = (host_header or "").split(":")[0].strip().lower()
+    if not host:
+        return False
+    if host in _LOOPBACK or host.endswith(".localhost"):
+        return True
+    return host in _ALLOWED_HOSTS
+
+
+def _cross_site_write(req) -> bool:
+    """True when a browser is making this write from another site."""
+    if req.method not in _WRITE_METHODS:
+        return False
+    # Chrome, Firefox and Safari all send this, and no HTTP client the Hub
+    # talks to does. "none" means the user typed the address.
+    fetch_site = (req.headers.get("Sec-Fetch-Site") or "").lower()
+    if fetch_site and fetch_site not in ("same-origin", "none"):
+        return True
+    origin = (req.headers.get("Origin") or "").strip()
+    if origin and origin.rstrip("/") != req.host_url.rstrip("/"):
+        return True
+    return False
+
+
+def _is_ea_path(path: str) -> bool:
+    return any(path.startswith(prefix) for prefix in _EA_PATHS)
+
 
 @app.before_request
-def _check_auth():
+def _check_request():
+    # These run before authentication, because they are what makes the
+    # loopback exemption below safe to keep.
+    if not _host_allowed(request.headers.get("Host", "")):
+        log.warning("Refused a request for Host %r from %s",
+                    request.headers.get("Host"), request.remote_addr)
+        return jsonify({"error": "host not allowed"}), 400
+
+    if _cross_site_write(request):
+        log.warning("Refused a cross-site %s %s from %s (origin %r)",
+                    request.method, request.path, request.remote_addr,
+                    request.headers.get("Origin"))
+        return jsonify({"error": "cross-site request refused"}), 403
+
+    length = request.content_length or 0
+    if length > _MAX_BODY:
+        return jsonify({"error": "request too large"}), 413
+
+    if _rate_limited(request.remote_addr):
+        return jsonify({"error": "too many requests"}), 429
+
+    # A dashboard password, once set, guards everything a person can reach.
+    if (_password_is_set() and not _signed_in()
+            and not _is_ea_path(request.path)
+            and not any(request.path.startswith(p) for p in _OPEN_PATHS)):
+        if request.path == "/" and request.method == "GET":
+            return _login_page()
+        token = request.headers.get("X-Hub-Token") or request.args.get("token") or ""
+        if not (_AUTH_TOKEN and hmac.compare_digest(token, _AUTH_TOKEN)):
+            return jsonify({"error": "sign in required"}), 401
+
     if not _AUTH_TOKEN:
         return None
     if request.remote_addr in _LOOPBACK and not os.getenv("HUB_AUTH_LOOPBACK_TOO"):
@@ -493,9 +662,29 @@ def _check_auth():
         or request.args.get("token")
         or ""
     )
-    if supplied != _AUTH_TOKEN:
+    # Constant time, so the token cannot be guessed a character at a time.
+    if not hmac.compare_digest(supplied, _AUTH_TOKEN):
+        _note_auth_failure(request.remote_addr)
         return jsonify({"error": "unauthorized"}), 401
     return None
+
+
+# A token is 32 hex characters; a few hundred wrong guesses a minute would
+# still take forever, but a locked door is cheaper than arithmetic.
+_auth_failures: dict = {}
+_auth_lock = threading.Lock()
+
+
+def _note_auth_failure(addr: str):
+    now = time.time()
+    with _auth_lock:
+        hits = [t for t in _auth_failures.get(addr, []) if now - t < 300]
+        hits.append(now)
+        _auth_failures[addr] = hits
+        if len(hits) == 10:
+            log.error("10 failed authentications from %s in 5 minutes", addr)
+            alerting.alert(f"Repeated failed authentication from {addr}",
+                           level="ERROR")
 
 
 @app.route("/signal", methods=["POST"])
@@ -684,12 +873,14 @@ def command_result(cmd_id: int):
 
 @app.route("/control/kill", methods=["POST"])
 def kill():
+    database.audit("kill switch on", address=request.remote_addr)
     _enable_kill_switch()
     return jsonify({"kill_switch": True}), 200
 
 
 @app.route("/control/resume", methods=["POST"])
 def resume():
+    database.audit("kill switch off", address=request.remote_addr)
     _disable_kill_switch()
     return jsonify({"kill_switch": False}), 200
 
@@ -769,6 +960,10 @@ def create_account():
         cfg = config_module.save_account(account_id, body)
     except ConfigError as exc:
         return jsonify({"error": str(exc)}), 400
+    database.audit("account added", target=account_id,
+                   detail="login " + str(cfg.get("login", "")) +
+                          (", LIVE" if cfg.get("live") else ""),
+                   address=request.remote_addr)
     log.info("Account %s added from the dashboard", account_id)
     return jsonify({"ok": True, "id": account_id, "config": cfg}), 201
 
@@ -783,6 +978,10 @@ def update_account(account_id: str):
         cfg = config_module.save_account(account_id, body)
     except ConfigError as exc:
         return jsonify({"error": str(exc)}), 400
+    database.audit("account edited", target=account_id,
+                   detail="login " + str(cfg.get("login", "")) +
+                          (", LIVE" if cfg.get("live") else ""),
+                   address=request.remote_addr)
     log.info("Account %s edited from the dashboard", account_id)
     return jsonify({"ok": True, "id": account_id, "config": cfg}), 200
 
@@ -804,6 +1003,7 @@ def remove_account(account_id: str):
         config_module.delete_account(account_id)
     except ConfigError as exc:
         return jsonify({"error": str(exc)}), 400
+    database.audit("account removed", target=account_id, address=request.remote_addr)
     log.warning("Account %s removed from the dashboard", account_id)
     return jsonify({"ok": True, "id": account_id}), 200
 
@@ -820,6 +1020,8 @@ def set_main_account():
     with _reconcile_lock:
         _main_positions.clear()        # the old account's positions are not ours
     _have_snapshot.clear()
+    database.audit("main account set", target=login or "(none)",
+                   address=request.remote_addr)
     log.warning("Main account login set to %s from the dashboard", login or "(none)")
     return jsonify({"ok": True, "login": login}), 200
 
@@ -837,6 +1039,8 @@ def patch_settings():
     except ConfigError as exc:
         return jsonify({"error": str(exc)}), 400
     needs_restart = [k for k in changed if not config_module.SETTINGS[k]["live"]]
+    database.audit("settings changed", detail=", ".join(changed),
+                   address=request.remote_addr)
     log.info("Settings changed from the dashboard: %s", ", ".join(changed))
     return jsonify({"ok": True, "changed": changed,
                     "needs_restart": needs_restart}), 200
@@ -930,6 +1134,7 @@ def arm_account_route(account_id: str):
     body = request.get_json(force=True, silent=True) or {}
     if body.get("disarm"):
         database.arm_account(account_id, False)
+        database.audit("disarmed", target=account_id, address=request.remote_addr)
         log.warning("[%s] Disarmed by the dashboard.", account_id)
         return jsonify({"ok": True, **database.armed_state(account_id)}), 200
 
@@ -938,6 +1143,8 @@ def arm_account_route(account_id: str):
         return jsonify({"error": "Type this account's login exactly to arm it."}), 400
 
     database.arm_account(account_id, True)
+    database.audit("ARMED for live copying", target=account_id,
+                   detail="login " + str(account.login), address=request.remote_addr)
     log.warning("[%s] ARMED for %s (login %s).",
                 account_id, database.trading_day(account_id), account.login)
     alerting.alert(f"{account_id} armed for live copying ({database.trading_day(account_id)}).",
@@ -1001,6 +1208,8 @@ def patch_account(account_id: str):
             patch[field] = val
     if not apply_account_override(account_id, patch):
         return jsonify({"error": f"Unknown account: {account_id}"}), 404
+    database.audit("account setting changed", target=account_id,
+                   detail=str(patch), address=request.remote_addr)
     log.info("Account %s updated via dashboard: %s", account_id, patch)
     return jsonify({"ok": True, "account_id": account_id, "applied": patch}), 200
 
@@ -1009,6 +1218,7 @@ def patch_account(account_id: str):
 def reset_circuit(account_id: str):
     """Manually reset a circuit-broken account."""
     database.set_circuit_broken(account_id, False, "")
+    database.audit("breaker reset", target=account_id, address=request.remote_addr)
     log.info("Circuit breaker reset for %s via dashboard", account_id)
     return jsonify({"ok": True}), 200
 
@@ -1265,6 +1475,105 @@ def dashboard():
     return "<h1>Dashboard not found</h1><p>Place dashboard.html in hub/</p>", 404
 
 
+_LOGIN_HTML = """<!doctype html><html><head><meta charset="utf-8">
+<title>Trade Replicator</title><meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+ body{font:14px -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;background:#f6f7f9;
+      color:#15171a;display:flex;min-height:100vh;align-items:center;justify-content:center;margin:0}
+ form{background:#fff;border:1px solid #e3e5e8;border-radius:10px;padding:28px;width:300px}
+ h1{font-size:15px;margin:0 0 4px}p{color:#6b7177;font-size:12px;margin:0 0 18px}
+ input{width:100%%;box-sizing:border-box;padding:9px 10px;border:1px solid #d6d9dd;
+       border-radius:6px;font-size:14px}
+ button{width:100%%;margin-top:12px;padding:9px;border:0;border-radius:6px;
+        background:#15171a;color:#fff;font-size:13px;cursor:pointer}
+ .err{color:#b4291f;font-size:12px;margin-top:10px}
+</style></head><body>
+<form method="post" action="/auth/login">
+  <h1>Trade Replicator</h1><p>%(sub)s</p>
+  <input type="password" name="password" placeholder="Password" autofocus
+         autocomplete="current-password">
+  <button type="submit">Sign in</button>
+  <div class="err">%(err)s</div>
+</form></body></html>"""
+
+
+def _login_page(error: str = "", code: int = 200):
+    body = _LOGIN_HTML % {"sub": "Sign in to manage copying.", "err": error}
+    return body, code, {"Content-Type": "text/html"}
+
+
+@app.route("/auth/login", methods=["GET", "POST"])
+def auth_login():
+    if not _password_is_set():
+        return jsonify({"error": "No password is set on this Hub."}), 400
+    if request.method == "GET":
+        return _login_page()
+
+    supplied = (request.form.get("password")
+                or (request.get_json(silent=True) or {}).get("password") or "")
+    if not _password_matches(supplied):
+        _note_auth_failure(request.remote_addr)
+        database.audit("sign-in refused", address=request.remote_addr)
+        log.warning("Failed dashboard sign-in from %s", request.remote_addr)
+        return _login_page("That password was not accepted.", 401)
+
+    session.clear()
+    session["signed_in"] = True
+    session.permanent = True
+    database.audit("signed in", address=request.remote_addr)
+    if request.is_json:
+        return jsonify({"ok": True}), 200
+    return redirect("/")
+
+
+@app.route("/auth/logout", methods=["POST", "GET"])
+def auth_logout():
+    session.clear()
+    if request.method == "GET":
+        return redirect("/")
+    return jsonify({"ok": True}), 200
+
+
+@app.route("/auth/status", methods=["GET"])
+def auth_status():
+    return jsonify({"password_set": _password_is_set(),
+                    "signed_in": _signed_in()}), 200
+
+
+@app.route("/auth/password", methods=["POST"])
+def auth_set_password():
+    """Set or change the dashboard password.
+
+    Changing one needs the old password. Setting the first one is allowed from
+    this machine only, which is the same trust the Hub already extends to
+    anything on loopback.
+    """
+    body = request.get_json(force=True, silent=True) or {}
+    new = str(body.get("password") or "")
+    if len(new) < 10:
+        return jsonify({"error": "Use at least 10 characters."}), 400
+
+    if _password_is_set():
+        if not (_signed_in() or _password_matches(str(body.get("current") or ""))):
+            return jsonify({"error": "The current password is required."}), 403
+    elif request.remote_addr not in _LOOPBACK:
+        return jsonify({"error": "The first password must be set from this machine."}), 403
+
+    config_module.set_internal(_PW_HASH_KEY, _hash_password(new))
+    session.clear()
+    session["signed_in"] = True
+    session.permanent = True
+    database.audit("password changed", address=request.remote_addr)
+    log.warning("Dashboard password changed from %s", request.remote_addr)
+    return jsonify({"ok": True}), 200
+
+
+@app.route("/audit", methods=["GET"])
+def audit_log():
+    return jsonify({"entries": database.get_audit(
+        min(int(request.args.get("limit", 200)), 1000))}), 200
+
+
 @app.route("/favicon.ico")
 def favicon():
     return ("", 204)
@@ -1299,6 +1608,11 @@ def create_app() -> Flask:
             "commands and stale accounts will NOT notify you."
         )
 
+    tightened = config_module.secure_existing_files()
+    if tightened:
+        log.warning("Made owner-only (they were readable by other users): %s",
+                    ", ".join(tightened))
+
     database.init_db()
     load_all()
 
@@ -1310,8 +1624,45 @@ def create_app() -> Flask:
     return app
 
 
+def _refuse_unsafe_bind(host: str):
+    """Binding to anything but loopback puts the Hub on a network.
+
+    Trade data and the token would then cross it in clear text, and the
+    loopback exemption would no longer be the only way in. Allowed, but only
+    deliberately: a token, an allowed Host, and an explicit acknowledgement.
+    """
+    if host in ("127.0.0.1", "::1", "localhost"):
+        return
+    problems = []
+    if not _AUTH_TOKEN:
+        problems.append("HUB_AUTH_TOKEN is not set")
+    if not _ALLOWED_HOSTS:
+        problems.append("HUB_ALLOWED_HOSTS does not name the address it is reached on")
+    if not os.getenv("HUB_ALLOW_INSECURE"):
+        problems.append("HUB_ALLOW_INSECURE is not set, and there is no TLS here: "
+                        "put the Hub behind an SSH tunnel, a VPN or a TLS proxy")
+    if problems:
+        log.critical("Refusing to listen on %s: %s", host, "; ".join(problems))
+        raise SystemExit(1)
+    log.warning("Listening on %s, not loopback. Everything on the wire is in "
+                "clear text unless a TLS proxy is in front.", host)
+
+
 if __name__ == "__main__":
     port = int(os.getenv("HUB_PORT", "5000"))
     host = os.getenv("HUB_HOST", "127.0.0.1")
+    _refuse_unsafe_bind(host)
     flask_app = create_app()
-    flask_app.run(host=host, port=port, threaded=True)
+    flask_app.config["MAX_CONTENT_LENGTH"] = _MAX_BODY
+
+    # The Flask development server is not meant to face anything. waitress is
+    # pure Python, installs on Windows, and is what the VPS instructions use.
+    try:
+        from waitress import serve
+        log.info("Serving with waitress on http://%s:%d", host, port)
+        serve(flask_app, host=host, port=port, threads=8, ident="")
+    except ImportError:
+        log.warning("waitress is not installed: falling back to the Flask "
+                    "development server. Fine locally, not for a VPS. "
+                    "Install it with: pip install waitress")
+        flask_app.run(host=host, port=port, threaded=True)

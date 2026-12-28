@@ -80,6 +80,10 @@ class HubTest(unittest.TestCase):
         main._main_positions.clear()
         main._have_snapshot.clear()
         database._offset_cache.clear()   # a broker offset must not leak between tests
+        os.environ.pop("HUB_PASSWORD_HASH", None)   # each test starts unlocked
+        main._rate.clear()
+        with self.c.session_transaction() as sess:
+            sess.clear()
         with database.get_db() as conn:
             conn.execute("DELETE FROM symbol_checks")
         self.checkin(10000.0)
@@ -756,6 +760,191 @@ class HubTest(unittest.TestCase):
             conn.execute("DELETE FROM signals")
         r = self.c.post(f"/accounts/{ACCT}/preflight", environ_base=LOCAL, json={})
         self.assertEqual(r.status_code, 400)
+
+    # ── browser-borne attacks on a loopback service ─────────────────────────
+    def test_cross_site_write_is_refused(self):
+        """Any page the browser loads can POST here. It must not be obeyed."""
+        r = self.c.post(f"/accounts/{ACCT}/arm", environ_base=LOCAL,
+                        json={"confirm_login": CLONE_LOGIN},
+                        headers={"Sec-Fetch-Site": "cross-site"})
+        self.assertEqual(r.status_code, 403)
+
+        r = self.c.post(f"/accounts/{ACCT}/arm", environ_base=LOCAL,
+                        json={"confirm_login": CLONE_LOGIN},
+                        headers={"Origin": "https://evil.example"})
+        self.assertEqual(r.status_code, 403)
+
+    def test_same_origin_and_typed_addresses_still_work(self):
+        for hdrs in ({"Sec-Fetch-Site": "same-origin"}, {"Sec-Fetch-Site": "none"}, {}):
+            r = self.c.patch(f"/accounts/{ACCT}", environ_base=LOCAL,
+                             json={"risk_pct": 1.0}, headers=hdrs)
+            self.assertEqual(r.status_code, 200, hdrs)
+
+    def test_the_executor_is_not_mistaken_for_a_browser(self):
+        """MQL5 WebRequest sends no Origin and no Sec-Fetch-Site."""
+        r = self.c.post(f"/commands/{ACCT}/pending", environ_base=LOCAL,
+                        json={"balance": 10000.0, "equity": 10000.0,
+                              "login": CLONE_LOGIN})
+        self.assertEqual(r.status_code, 200)
+
+    def test_reads_are_not_blocked_cross_site(self):
+        """A GET changes nothing, and the browser cannot read the reply anyway."""
+        r = self.c.get("/status", environ_base=LOCAL,
+                       headers={"Sec-Fetch-Site": "cross-site"})
+        self.assertEqual(r.status_code, 200)
+
+    def test_dns_rebinding_host_is_refused(self):
+        r = self.c.get("/status", environ_base=LOCAL,
+                       headers={"Host": "rebind.evil.example"})
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("host", r.get_json()["error"])
+
+    def test_allowed_hosts_can_be_named(self):
+        main._ALLOWED_HOSTS.add("hub.lan")
+        try:
+            r = self.c.get("/status", environ_base=LOCAL, headers={"Host": "hub.lan"})
+            self.assertEqual(r.status_code, 200)
+        finally:
+            main._ALLOWED_HOSTS.discard("hub.lan")
+
+    def test_oversized_body_is_refused(self):
+        r = self.c.post("/signal", environ_base=LOCAL,
+                        data=b"x" * (main._MAX_BODY + 1),
+                        content_type="application/json")
+        self.assertEqual(r.status_code, 413)
+
+    def test_token_comparison_is_constant_time(self):
+        import inspect
+        src = inspect.getsource(main._check_request)
+        self.assertIn("compare_digest", src)
+        self.assertNotIn('supplied != _AUTH_TOKEN', src)
+
+    def test_a_non_loopback_bind_without_a_token_is_refused(self):
+        token, hosts = main._AUTH_TOKEN, set(main._ALLOWED_HOSTS)
+        try:
+            main._AUTH_TOKEN = ""
+            main._ALLOWED_HOSTS.clear()
+            with self.assertRaises(SystemExit):
+                main._refuse_unsafe_bind("0.0.0.0")
+            main._refuse_unsafe_bind("127.0.0.1")      # loopback is always fine
+        finally:
+            main._AUTH_TOKEN = token
+            main._ALLOWED_HOSTS.clear()
+            main._ALLOWED_HOSTS.update(hosts)
+
+    def test_written_config_is_owner_only(self):
+        import stat
+        self.c.post("/accounts", environ_base=LOCAL,
+                    json={"id": "perm_check", "login": "10000999", "platform": "MT5",
+                          "risk_pct": 1.0})
+        mode = stat.S_IMODE(os.stat(_cfg / "accounts.yaml").st_mode)
+        self.assertEqual(mode & 0o077, 0, f"group/other can read: {oct(mode)}")
+        self.c.delete("/accounts/perm_check", environ_base=LOCAL, json={"confirm": True})
+
+    # ── dashboard password ──────────────────────────────────────────────────
+    def _set_password(self, pw="a-long-test-password"):
+        r = self.c.post("/auth/password", environ_base=LOCAL, json={"password": pw})
+        self.assertEqual(r.status_code, 200, r.data)
+        with self.c.session_transaction() as sess:
+            sess.clear()                      # setting one signs you in; start clean
+
+    def test_without_a_password_nothing_changes(self):
+        self.assertEqual(self.c.get("/status", environ_base=LOCAL).status_code, 200)
+        st = self.c.get("/auth/status", environ_base=LOCAL).get_json()
+        self.assertFalse(st["password_set"])
+
+    def test_a_password_locks_the_dashboard(self):
+        self._set_password()
+        self.assertEqual(self.c.get("/status", environ_base=LOCAL).status_code, 401)
+        r = self.c.get("/", environ_base=LOCAL)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn(b"Sign in", r.data)      # the login page, not the dashboard
+
+    def test_signing_in_and_out(self):
+        self._set_password()
+        bad = self.c.post("/auth/login", environ_base=LOCAL, json={"password": "wrong-one-here"})
+        self.assertEqual(bad.status_code, 401)
+        self.assertEqual(self.c.get("/status", environ_base=LOCAL).status_code, 401)
+
+        ok = self.c.post("/auth/login", environ_base=LOCAL,
+                         json={"password": "a-long-test-password"})
+        self.assertEqual(ok.status_code, 200)
+        self.assertEqual(self.c.get("/status", environ_base=LOCAL).status_code, 200)
+
+        self.c.post("/auth/logout", environ_base=LOCAL)
+        self.assertEqual(self.c.get("/status", environ_base=LOCAL).status_code, 401)
+
+    def test_the_eas_are_never_locked_out(self):
+        """A dashboard password must not stop the copier from working."""
+        self._set_password()
+        self.assertEqual(
+            self.c.post(f"/commands/{ACCT}/pending", environ_base=LOCAL,
+                        json={"balance": 10000.0, "equity": 10000.0,
+                              "login": CLONE_LOGIN}).status_code, 200)
+        self.assertEqual(
+            self.c.post("/signal", environ_base=LOCAL, json={
+                "event_type": "CLOSE", "symbol": "EURUSD", "ticket_id": "9", 
+                "event_id": eid(), "timestamp": "2026.09.22 12:00:00"}).status_code, 200)
+
+    def test_changing_a_password_needs_the_old_one(self):
+        self._set_password()
+        r = self.c.post("/auth/password", environ_base=LOCAL,
+                        json={"password": "another-long-password"})
+        self.assertEqual(r.status_code, 403)
+        r = self.c.post("/auth/password", environ_base=LOCAL,
+                        json={"password": "another-long-password",
+                              "current": "a-long-test-password"})
+        self.assertEqual(r.status_code, 200)
+
+    def test_short_passwords_are_refused(self):
+        r = self.c.post("/auth/password", environ_base=LOCAL, json={"password": "short"})
+        self.assertEqual(r.status_code, 400)
+
+    def test_the_first_password_cannot_be_set_remotely(self):
+        r = self.c.post("/auth/password", json={"password": "a-long-test-password"},
+                        environ_base={"REMOTE_ADDR": "10.0.0.9"},
+                        headers={"X-Hub-Token": os.environ["HUB_AUTH_TOKEN"]})
+        self.assertEqual(r.status_code, 403)
+
+    def test_the_hash_is_salted_and_never_the_password(self):
+        stored = main._hash_password("a-long-test-password")
+        self.assertTrue(stored.startswith("scrypt$"))
+        self.assertNotIn("a-long-test-password", stored)
+        self.assertNotEqual(stored, main._hash_password("a-long-test-password"))
+
+    # ── audit trail ─────────────────────────────────────────────────────────
+    def test_acts_that_matter_are_recorded(self):
+        self.c.post(f"/accounts/{ACCT}/arm", environ_base=LOCAL,
+                    json={"confirm_login": CLONE_LOGIN})
+        self.c.post("/control/kill", environ_base=LOCAL, json={})
+        self.c.post("/control/resume", environ_base=LOCAL, json={})
+        actions = [e["action"] for e in database.get_audit(20)]
+        for expected in ("ARMED for live copying", "kill switch on", "kill switch off"):
+            self.assertIn(expected, actions)
+        entry = database.get_audit(20)[0]
+        self.assertTrue(entry["at"])
+        self.assertEqual(entry["address"], "127.0.0.1")
+
+    def test_the_audit_trail_is_readable_through_the_api(self):
+        self.c.post("/control/kill", environ_base=LOCAL, json={})
+        self.c.post("/control/resume", environ_base=LOCAL, json={})
+        r = self.c.get("/audit?limit=5", environ_base=LOCAL)
+        self.assertEqual(r.status_code, 200)
+        self.assertTrue(r.get_json()["entries"])
+
+    # ── rate limiting ───────────────────────────────────────────────────────
+    def test_a_flood_is_cut_off(self):
+        original = main._RATE_LIMIT
+        main._RATE_LIMIT = 5
+        main._rate.clear()               # setUp's check-in already used a slot
+        try:
+            codes = [self.c.get("/status", environ_base=LOCAL).status_code
+                     for _ in range(8)]
+            self.assertIn(429, codes)
+            self.assertEqual(codes[:5], [200] * 5)
+        finally:
+            main._RATE_LIMIT = original
+            main._rate.clear()
 
     def test_dashboard_served(self):
         r = self.c.get("/", environ_base=LOCAL)

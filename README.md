@@ -23,7 +23,8 @@ trade-replicator/
 ├── mql5/                  WatcherEA.mq5 · ExecutorEA.mq5
 ├── config/                accounts.example.yaml · instruments.yaml
 ├── scripts/               start-hub.bat, run-hub.command, install-autostart.ps1, demo.py
-├── tests/                 47 end-to-end tests, no MetaTrader needed
+├── docs/                  security.md (threat model, VPS hardening) · windows-setup.md
+├── tests/                 77 end-to-end tests, no MetaTrader needed
 └── .github/workflows/     CI: tests on Windows and Linux, secret scan
 ```
 
@@ -78,6 +79,7 @@ git clone https://github.com/RobinLefebvreZH/trade-replicator.git
 cd trade-replicator
 copy .env.example .env
 copy config\accounts.example.yaml config\accounts.yaml
+pip install --require-hashes -r requirements.txt
 scripts\start-hub.bat
 ```
 
@@ -166,7 +168,7 @@ settings, and nothing needs restarting.
 
 ## Tested
 
-`python tests/test_hub.py` runs 56 end-to-end tests against a real Flask test
+`python tests/test_hub.py` runs 77 end-to-end tests against a real Flask test
 client and a throwaway SQLite database. No MetaTrader, no network, about one
 second. They cover:
 
@@ -185,12 +187,35 @@ second. They cover:
 | Retry | Retryable errors back off and retry; a cancelled command is never resurrected; non-retryable errors stop at once |
 | Config editing | Add, edit, remove and validate accounts; duplicate logins refused; the main login cannot also be a clone; settings written to `.env` with bounds |
 | Reporting | Performance by period, trade history, CSV and JSON export, activity with latency |
+| Security | Cross-site writes refused, DNS rebinding refused, oversized bodies refused, constant-time token comparison, dashboard password and sessions, audit trail, rate limiting, config written owner-only, non-loopback bind refused without a token |
 
 Verified by hand as well: a live Hub driven over HTTP with two accounts, one
 demo and one marked live, through arm, copy, disarm and refuse; the dashboard
 screenshotted at 1280px and 390px with no console errors; and one real copy
 executed end to end on two MetaQuotes demo accounts, a main BUY mirrored as a
 clone SELL in inverse mode.
+
+## Security
+
+The Hub never holds a broker password. Both EAs run inside terminals you logged
+into yourself, so the only credentials in this project are its own. A cloud
+copier has to hold the keys to your accounts; this one has nothing to steal
+that would let anyone log in as you.
+
+On top of that: writes carrying a cross-site origin are refused, so no page you
+visit can drive the Hub on loopback; the `Host` header is pinned, which blocks
+DNS rebinding; `.env`, `accounts.yaml` and the database are owner-only; an
+optional dashboard password gates every human route with a signed
+`HttpOnly`, `SameSite=Strict` session; every act that moves money, risk or
+access is written to an append-only audit trail; and the Hub refuses to listen
+on a network address without a token and a deliberate acknowledgement that
+there is no TLS.
+
+What it does not do matters as much, and
+**[docs/security.md](docs/security.md)** says so plainly: it does not protect
+against someone with an account on the machine, there is no encryption on the
+wire without a tunnel, and nothing here has been audited. That document also
+carries the VPS hardening steps, which matter more than the application does.
 
 ## Known limitations
 
@@ -202,8 +227,11 @@ clone SELL in inverse mode.
   installations side by side.
 - **Hedging accounts only.** The Executor refuses to run on a netting account,
   where one position per symbol makes per-copy tracking impossible.
-- **The Hub trusts its own machine.** Loopback requests skip the shared secret.
-  Exposing the port to a network without a tunnel is not supported.
+- **The Hub trusts its own machine.** Anyone with an account on it can read the
+  database and the config. The machine is the security boundary.
+- **No TLS.** Across a network, use an SSH tunnel, a VPN or a TLS proxy. The
+  Hub refuses to listen on a network address unless you say you understand that.
+- **Not audited.** The security work is careful, but nobody has attacked it.
 - **The news guard needs the internet.** If the ForexFactory calendar cannot be
   downloaded, the guard says so loudly and trades are not protected meanwhile.
 - **Slippage is not modelled.** A copy is placed at market when the command is
@@ -217,11 +245,13 @@ clone SELL in inverse mode.
 
 1. Two weeks of demo running with alerts configured, reviewing every failed command.
 2. A restart test under load: kill the Hub mid-trade, confirm nothing is copied twice.
-3. Move the Hub to a Windows VPS with `install-autostart.ps1` so the terminals stay up.
-4. First real account at the smallest risk the broker allows, marked **real money**
+3. Set a dashboard password, and read [docs/security.md](docs/security.md)
+   before anything faces a network.
+4. Move the Hub to a Windows VPS with `install-autostart.ps1` so the terminals stay up.
+5. First real account at the smallest risk the broker allows, marked **real money**
    so it has to be armed, left in dry run for a day before arming.
-5. Symbol pre-flight against the real broker before the first armed day.
-6. Settle the prop-firm question in writing before copying to a funded account.
+6. Symbol pre-flight against the real broker before the first armed day.
+7. Settle the prop-firm question in writing before copying to a funded account.
 
 ## Before real money: checklist
 
@@ -239,7 +269,7 @@ clone SELL in inverse mode.
 
 | Where | Command | What |
 |---|---|---|
-| repo root | `python tests/test_hub.py` | 47 end-to-end tests; no MetaTrader needed |
+| repo root | `python tests/test_hub.py` | 77 end-to-end tests; no MetaTrader needed |
 | repo root | `python scripts/demo.py` | A Hub with simulated accounts, on its own database |
 | repo root | `scripts\start-hub.bat` | Start the Hub on Windows |
 | repo root | `scripts/run-hub.command` | Start the Hub on macOS |

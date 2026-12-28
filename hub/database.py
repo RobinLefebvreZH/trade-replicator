@@ -54,6 +54,14 @@ _local = threading.local()
 
 def _connect() -> sqlite3.Connection:
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    # The database holds every trade, balance and login. Owner only.
+    import os as _os
+    try:
+        _os.chmod(DB_PATH.parent, 0o700)
+        if DB_PATH.exists():
+            _os.chmod(DB_PATH, 0o600)
+    except OSError:
+        pass
     conn = sqlite3.connect(str(DB_PATH), detect_types=sqlite3.PARSE_DECLTYPES)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
@@ -80,6 +88,17 @@ def init_db():
             -- event_id is generated once by the Watcher when an event is
             -- first queued, and reused on every retry of that same event.
             -- The UNIQUE index below is what makes replay safe.
+            -- Every act that changes money, risk or access, kept append-only.
+            -- "Who armed the live account at 02:00" has to have an answer.
+            CREATE TABLE IF NOT EXISTS audit (
+                id        INTEGER PRIMARY KEY AUTOINCREMENT,
+                at        TEXT DEFAULT (datetime('now')),
+                address   TEXT,
+                action    TEXT NOT NULL,
+                target    TEXT,
+                detail    TEXT
+            );
+
             -- The Executor's last answer about which symbols it can trade.
             CREATE TABLE IF NOT EXISTS symbol_checks (
                 account_id  TEXT PRIMARY KEY,
@@ -522,6 +541,26 @@ def upsert_account_state(account_id: str, balance: float, equity: float,
                 "UPDATE daily_pnl SET current_pnl_pct=? WHERE account_id=? AND date=?",
                 (pnl_pct, account_id, today),
             )
+
+
+def audit(action: str, target: str = "", detail: str = "", address: str = ""):
+    """Record one act. Never updated, never deleted by the application."""
+    try:
+        with get_db() as conn:
+            conn.execute(
+                """INSERT INTO audit (address, action, target, detail)
+                   VALUES (?,?,?,?)""",
+                (address or "", action, target or "", detail or ""),
+            )
+    except sqlite3.Error:                 # auditing must never break the act
+        pass
+
+
+def get_audit(limit: int = 200) -> List[Dict[str, Any]]:
+    with get_db() as conn:
+        rows = conn.execute(
+            "SELECT * FROM audit ORDER BY id DESC LIMIT ?", (int(limit),)).fetchall()
+        return [dict(r) for r in rows]
 
 
 def recent_main_symbols(limit: int = 25) -> List[str]:
