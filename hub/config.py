@@ -47,6 +47,9 @@ def _load_accounts() -> Dict[str, AccountConfig]:
             min_lot=float(cfg.get("min_lot", 0.01)),
             lot_step=float(cfg.get("lot_step", 0.01)),
             daily_loss_limit_pct=float(cfg.get("daily_loss_limit_pct", 5.0)),
+            max_concurrent_risk_pct=(
+                float(cfg["max_concurrent_risk_pct"])
+                if cfg.get("max_concurrent_risk_pct") else None),
             credentials=cfg.get("credentials"),
             terminal_path=cfg.get("terminal_path"),
             symbol_prefix=cfg.get("symbol_prefix", ""),
@@ -74,6 +77,7 @@ def _apply_runtime_overrides():
             if "inverse"              in overrides: acct.inverse              = overrides["inverse"]
             if "risk_pct"             in overrides: acct.risk_pct             = overrides["risk_pct"]
             if "daily_loss_limit_pct" in overrides: acct.daily_loss_limit_pct = overrides["daily_loss_limit_pct"]
+            if "max_concurrent_risk_pct" in overrides: acct.max_concurrent_risk_pct = overrides["max_concurrent_risk_pct"]
 
 
 def apply_account_override(account_id: str, patch: Dict[str, Any]):
@@ -108,3 +112,253 @@ def resolve_symbol(main_symbol: str, account: AccountConfig) -> str:
     if main_symbol in account.symbol_mappings:
         return account.symbol_mappings[main_symbol]
     return account.symbol_prefix + main_symbol + account.symbol_suffix
+
+
+# ---------------------------------------------------------------------------
+# Writing accounts.yaml from the dashboard
+# ---------------------------------------------------------------------------
+
+import re
+import shutil
+
+_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,39}$")
+
+_HEADER = """# Clone accounts for the Trade Replicator Hub.
+#
+# The MAIN account is NOT listed here: it runs WatcherEA and nothing is copied
+# to it. Name its login in .env as MAIN_ACCOUNT_LOGIN.
+#
+# This file is written by the dashboard when accounts are added, edited or
+# removed. The previous version is kept as accounts.yaml.bak on every write,
+# and comments you add by hand are not preserved.
+"""
+
+_WRITABLE = {
+    "platform", "login", "enabled", "inverse", "risk_pct", "max_lot", "min_lot",
+    "lot_step", "daily_loss_limit_pct", "max_concurrent_risk_pct",
+    "symbol_prefix", "symbol_suffix", "symbol_mappings", "terminal_path",
+}
+
+_NUMERIC = {
+    "risk_pct": (0.01, 10.0), "max_lot": (0.01, 1000.0), "min_lot": (0.01, 1000.0),
+    "lot_step": (0.001, 10.0), "daily_loss_limit_pct": (0.1, 50.0),
+    "max_concurrent_risk_pct": (0.01, 50.0),
+}
+
+
+class ConfigError(ValueError):
+    """A rejected change to accounts.yaml, with a message meant for a person."""
+
+
+def _accounts_path() -> Path:
+    return _CONFIG_DIR / "accounts.yaml"
+
+
+def _read_raw() -> Dict[str, Any]:
+    path = _accounts_path()
+    if not path.exists():
+        return {"accounts": {}}
+    with open(path) as f:
+        raw = yaml.safe_load(f) or {}
+    raw.setdefault("accounts", {})
+    return raw
+
+
+def _write_raw(raw: Dict[str, Any]):
+    """Write accounts.yaml, keeping the previous version beside it."""
+    path = _accounts_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists():
+        shutil.copyfile(path, path.with_suffix(".yaml.bak"))
+    body = yaml.safe_dump(raw, sort_keys=False, default_flow_style=False,
+                          allow_unicode=True)
+    tmp = path.with_suffix(".yaml.tmp")
+    tmp.write_text(_HEADER + "\n" + body)
+    tmp.replace(path)                     # replace in one step, never half a file
+    load_all()
+
+
+def validate_account(account_id: str, cfg: Dict[str, Any],
+                     existing: bool = False) -> Dict[str, Any]:
+    if not _ID_RE.match(account_id or ""):
+        raise ConfigError(
+            "The name may use lower-case letters, digits, dash and underscore, "
+            "2 to 40 characters. It is what ExecutorEA's InpAccountID must match.")
+
+    clean: Dict[str, Any] = {k: v for k, v in (cfg or {}).items() if k in _WRITABLE}
+    clean["platform"] = str(clean.get("platform", "MT5")).upper()
+    if clean["platform"] != "MT5":
+        raise ConfigError("Only MT5 accounts are supported.")
+
+    login = str(clean.get("login", "") or "").strip()
+    if not login.isdigit():
+        raise ConfigError("Login must be the MT5 account number, digits only.")
+    clean["login"] = login
+
+    for field, (lo, hi) in _NUMERIC.items():
+        if field in clean and clean[field] is not None:
+            try:
+                value = float(clean[field])
+            except (TypeError, ValueError):
+                raise ConfigError(f"{field} must be a number.")
+            if not (lo <= value <= hi):
+                raise ConfigError(f"{field} must be between {lo} and {hi}.")
+            clean[field] = value
+
+    if float(clean.get("min_lot", 0.01)) > float(clean.get("max_lot", 10.0)):
+        raise ConfigError("min_lot cannot be larger than max_lot.")
+
+    clean["enabled"] = bool(clean.get("enabled", True))
+    clean["inverse"] = bool(clean.get("inverse", False))
+    for field, default in (("symbol_prefix", ""), ("symbol_suffix", "")):
+        clean[field] = str(clean.get(field, default) or "")
+    if not isinstance(clean.get("symbol_mappings", {}), dict):
+        raise ConfigError("symbol_mappings must be a mapping of symbol to symbol.")
+
+    main = os.getenv("MAIN_ACCOUNT_LOGIN", "").strip()
+    if main and login and login == main:
+        raise ConfigError(
+            "That is the main account's login. The main account is watched, "
+            "never copied to, so it cannot also be a clone.")
+
+    others = {aid: c for aid, c in _read_raw()["accounts"].items() if aid != account_id}
+    for other_id, other in others.items():
+        if login and str(other.get("login", "")) == login:
+            raise ConfigError(f"Login {login} is already used by {other_id}.")
+    if not existing and account_id in _read_raw()["accounts"]:
+        raise ConfigError(f"An account named {account_id} already exists.")
+    return clean
+
+
+def save_account(account_id: str, cfg: Dict[str, Any]) -> Dict[str, Any]:
+    raw = _read_raw()
+    clean = validate_account(account_id, cfg, existing=account_id in raw["accounts"])
+    raw["accounts"][account_id] = clean
+    _write_raw(raw)
+    return clean
+
+
+def delete_account(account_id: str):
+    raw = _read_raw()
+    if account_id not in raw["accounts"]:
+        raise ConfigError(f"No account named {account_id}.")
+    del raw["accounts"][account_id]
+    _runtime_overrides.pop(account_id, None)
+    _write_raw(raw)
+
+
+def get_account_raw(account_id: str) -> Optional[Dict[str, Any]]:
+    return _read_raw()["accounts"].get(account_id)
+
+
+def all_accounts_raw() -> Dict[str, Any]:
+    return _read_raw()["accounts"]
+
+
+# ---------------------------------------------------------------------------
+# The main account's login lives in .env, not in accounts.yaml
+# ---------------------------------------------------------------------------
+
+def _env_path() -> Path:
+    return Path(os.getenv("ENV_FILE")
+                or Path(__file__).resolve().parent.parent / ".env")
+
+
+def get_main_login() -> str:
+    return os.getenv("MAIN_ACCOUNT_LOGIN", "").strip()
+
+
+def set_main_login(login: str) -> str:
+    """Rewrite only MAIN_ACCOUNT_LOGIN in .env, leaving every other line alone."""
+    login = str(login or "").strip()
+    if login and not login.isdigit():
+        raise ConfigError("The main login must be the MT5 account number, digits only.")
+    for acct_id, cfg in all_accounts_raw().items():
+        if login and str(cfg.get("login", "")) == login:
+            raise ConfigError(
+                f"{acct_id} already copies to that login. An account cannot be "
+                f"both the main account and a clone.")
+
+    _write_env("MAIN_ACCOUNT_LOGIN", login)
+    return login
+
+
+# ---------------------------------------------------------------------------
+# Settings the dashboard may change, written into .env
+# ---------------------------------------------------------------------------
+# live: takes effect on the next signal. restart: read once at startup.
+SETTINGS = {
+    "ALERT_TELEGRAM_TOKEN":      {"label": "Telegram bot token", "live": True, "secret": True},
+    "ALERT_TELEGRAM_CHAT_ID":    {"label": "Telegram chat ID", "live": True},
+    "ALERT_WEBHOOK_URL":         {"label": "Webhook URL", "live": True, "secret": True},
+    "NEWS_WINDOW_MINUTES":       {"label": "News guard window, minutes either side",
+                                  "live": True, "number": (0, 120), "default": "5"},
+    "DISPATCH_TIMEOUT_SECONDS":  {"label": "Re-send a command after, seconds",
+                                  "live": True, "number": (30, 3600), "default": "120"},
+    "RECONCILE_EVERY_SECONDS":   {"label": "Compare main and clones every, seconds",
+                                  "live": True, "number": (60, 86400), "default": "300"},
+    "EQUITY_KEEP_DAYS":          {"label": "Keep equity samples for, days",
+                                  "live": True, "number": (1, 3650), "default": "30"},
+    "HUB_HOST":                  {"label": "Listen on", "live": False,
+                                  "default": "127.0.0.1"},
+    "HUB_PORT":                  {"label": "Port", "live": False, "number": (1, 65535),
+                                  "default": "5001"},
+    "HUB_AUTH_TOKEN":            {"label": "Token for access from other machines",
+                                  "live": False, "secret": True},
+}
+
+
+def get_settings() -> Dict[str, Any]:
+    """Current values. Secrets are reported as set or not set, never returned."""
+    out = {}
+    for key, meta in SETTINGS.items():
+        # Show what is actually in force, not a blank box, when a value has
+        # never been written and the code is using its default.
+        value = os.getenv(key) or meta.get("default", "")
+        out[key] = {
+            "label": meta["label"],
+            "live": meta["live"],
+            "secret": bool(meta.get("secret")),
+            "value": ("" if meta.get("secret") else value),
+            "is_set": bool(value),
+            "number": meta.get("number"),
+        }
+    return out
+
+
+def set_settings(values: Dict[str, Any]) -> List[str]:
+    """Write the given settings into .env. Returns the keys that changed."""
+    changed = []
+    for key, value in (values or {}).items():
+        meta = SETTINGS.get(key)
+        if not meta:
+            raise ConfigError(f"{key} is not a setting this app can change.")
+        value = "" if value is None else str(value).strip()
+        bounds = meta.get("number")
+        if bounds and value:
+            try:
+                number = float(value)
+            except ValueError:
+                raise ConfigError(f"{meta['label']} must be a number.")
+            if not (bounds[0] <= number <= bounds[1]):
+                raise ConfigError(
+                    f"{meta['label']} must be between {bounds[0]} and {bounds[1]}.")
+        changed.append(key)
+        _write_env(key, value)
+    return changed
+
+
+def _write_env(key: str, value: str):
+    path = _env_path()
+    lines = path.read_text().splitlines() if path.exists() else []
+    out, written = [], False
+    for line in lines:
+        if line.startswith(f"{key}="):
+            out.append(f"{key}={value}")
+            written = True
+        else:
+            out.append(line)
+    if not written:
+        out.append(f"{key}={value}")
+    path.write_text("\n".join(out) + "\n")
+    os.environ[key] = value

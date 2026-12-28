@@ -7,8 +7,13 @@ Additionally the Hub can trigger a reconcile on demand via GET /reconcile.
 """
 
 import logging
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Set
+
+def _utcnow():
+    """Naive UTC, matching SQLite's datetime('now')."""
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
 
 from . import alerting, database
 
@@ -60,7 +65,7 @@ def run_reconciliation(main_positions: List[Dict[str, Any]], account_ids: List[s
 
 def check_stale_accounts(account_ids: List[str]):
     """Alert if any account hasn't checked in recently."""
-    cutoff = datetime.utcnow() - timedelta(minutes=_STALE_MINUTES)
+    cutoff = _utcnow() - timedelta(minutes=_STALE_MINUTES)
     for account_id in account_ids:
         state = database.get_account_state(account_id)
         if not state:

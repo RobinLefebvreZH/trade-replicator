@@ -16,14 +16,14 @@ trade-replicator/
 ├── hub/                   Flask service
 │   ├── main.py            routes, signal fan-out, retry and monitor threads
 │   ├── database.py        SQLite schema and queries
-│   ├── adapters/          per-platform command builders (MT5, MatchTrader stub)
+│   ├── adapters/          mt5_adapter.py, builds each account's commands
 │   ├── news_guard.py      ForexFactory calendar, TP removal around events
 │   ├── reconciler.py      main vs clone position drift
 │   └── dashboard.html     single-file UI
 ├── mql5/                  WatcherEA.mq5 · ExecutorEA.mq5
 ├── config/                accounts.example.yaml · instruments.yaml
-├── scripts/               start-hub.bat · run-hub.command · install-autostart.ps1
-├── tests/                 34 end-to-end tests, no MetaTrader needed
+├── scripts/               start-hub.bat, run-hub.command, install-autostart.ps1, demo.py
+├── tests/                 47 end-to-end tests, no MetaTrader needed
 └── .github/workflows/     CI: tests on Windows and Linux, secret scan
 ```
 
@@ -81,6 +81,24 @@ Edit `.env` (`MAIN_ACCOUNT_LOGIN`) and `config\accounts.yaml` (one block per clo
 
 On macOS, `scripts/run-hub.command` does the same thing.
 
+## Try it without MetaTrader
+
+```bash
+python scripts/demo.py
+```
+
+It starts a second Hub on port 5002 with its own database (`data/demo.db`), seeds
+a few months of closed trades, then plays the part of WatcherEA and ExecutorEA:
+an open, a stop moved to break even, a partial close, a close in profit, one
+account that cannot take a trade for lack of margin, and a position left open.
+Your real database is untouched. Open http://127.0.0.1:5002 and every part of
+the dashboard has something in it, including the track record behind the profile
+icon. Ctrl+C stops it, and `data/demo.db` can be deleted afterwards.
+
+To drive a Hub that is already running, with your real accounts attached:
+`python scripts/demo.py --hub http://127.0.0.1:5001`. Those trades go into that
+Hub's record, so do it on purpose.
+
 ## Quick start (the EAs)
 
 1. In each terminal: **File → Open Data Folder**, copy `mql5\*.mq5` into `MQL5\Experts\`, open MetaEditor (F4) and compile both (F7).
@@ -104,6 +122,37 @@ On macOS, `scripts/run-hub.command` does the same thing.
 Dry run and the EA version travel with every check-in, so the dashboard can say
 plainly which accounts are only simulating.
 
+## Managing accounts
+
+The Accounts section is the editor. The main account sits first, in a red frame
+with a crown: it is watched by WatcherEA and nothing is ever copied to it, so it
+has no risk settings. Click it to set its login, which is written to
+`MAIN_ACCOUNT_LOGIN` in `.env`.
+
+Every other card is a clone. "Add an account" asks for a name, the MT5 login,
+risk per trade, the daily loss limit, lot bounds, a symbol suffix, a cap on risk
+across open copies, and the copy mode. Under "Symbol names at this broker" you
+can map a symbol one to one, as `EURUSD=EURUSD.a`, which is the usual reason a
+copy fails at a new broker. "Edit" changes any of those, "Remove" takes two
+clicks, and "Test connection" reports whether an Executor is really checked in,
+its version, its login, and whether it is in dry run.
+
+Alerts, timings and the news window are editable in the app too, under the
+profile icon, Settings. They are written to `.env`; the ones that are read once
+at startup say so.
+
+The Hub refuses changes that would misconfigure copying: a name that is not
+usable as ExecutorEA's `InpAccountID`, a login already used by another account,
+a clone that reuses the main account's login, `min_lot` above `max_lot`, or risk
+outside 0.01 to 10 percent. Removing an account that still holds open copies is
+refused as well, since those positions would be left untracked on the broker.
+Pausing is usually what is meant, and the message says so.
+
+Edits are written to `config/accounts.yaml`, with the previous version kept as
+`config/accounts.yaml.bak`. Comments you add to that file by hand are not
+preserved. The Hub reloads the file immediately, so the next signal uses the new
+settings, and nothing needs restarting.
+
 ## Before real money: checklist
 
 - [ ] Two weeks on demo with alerts configured, reviewing every failed command.
@@ -119,7 +168,8 @@ plainly which accounts are only simulating.
 
 | Where | Command | What |
 |---|---|---|
-| repo root | `python tests/test_hub.py` | 34 end-to-end tests; no MetaTrader needed |
+| repo root | `python tests/test_hub.py` | 47 end-to-end tests; no MetaTrader needed |
+| repo root | `python scripts/demo.py` | A Hub with simulated accounts, on its own database |
 | repo root | `scripts\start-hub.bat` | Start the Hub on Windows |
 | repo root | `scripts/run-hub.command` | Start the Hub on macOS |
 | repo root | `powershell -ExecutionPolicy Bypass -File scripts\install-autostart.ps1` | Start the Hub at boot on a VPS |
@@ -127,6 +177,8 @@ plainly which accounts are only simulating.
 | anywhere | `curl 127.0.0.1:5001/positions` | What is mirrored right now, with drift |
 | anywhere | `curl 127.0.0.1:5001/activity` | Main events with each account's outcome and latency |
 | anywhere | `curl 127.0.0.1:5001/performance` | Track record by period, month and account |
+| anywhere | `curl 127.0.0.1:5001/accounts` | Account config as stored, plus the main account |
+| anywhere | `curl 127.0.0.1:5001/accounts/<id>/check` | Is an Executor really there, and in what state |
 | anywhere | `curl -O 127.0.0.1:5001/export/trades.csv` | Every realised close as CSV |
 | anywhere | `curl 127.0.0.1:5001/reconcile` | Compare main and clone positions now |
 

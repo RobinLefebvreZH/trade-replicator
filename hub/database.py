@@ -2,9 +2,14 @@ import json
 import sqlite3
 import threading
 from contextlib import contextmanager
-from datetime import datetime, date
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Generator, List, Optional
+
+def _utcnow():
+    """Naive UTC, matching SQLite's datetime('now')."""
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
 
 DB_PATH = Path(str(__import__("os").getenv("DB_PATH", "data/hub.db")))
 _local = threading.local()
@@ -108,6 +113,7 @@ def init_db():
                 direction    TEXT NOT NULL,
                 volume       REAL NOT NULL DEFAULT 0,
                 main_volume  REAL,
+                risk_amount  REAL,
                 entry_price  REAL,
                 sl           REAL,
                 tp           REAL,
@@ -164,6 +170,7 @@ def init_db():
                 account_id        TEXT NOT NULL,
                 date              TEXT NOT NULL,
                 starting_balance  REAL,
+                starting_equity   REAL,
                 current_pnl_pct   REAL DEFAULT 0.0,
                 circuit_broken    INTEGER DEFAULT 0,
                 UNIQUE(account_id, date)
@@ -236,6 +243,18 @@ def _migrate():
         if "acknowledged_at" not in cmd_cols:
             conn.execute("ALTER TABLE commands ADD COLUMN acknowledged_at TEXT")
 
+        # What this copy puts at risk, so concurrent risk can be capped.
+        if "risk_amount" not in cols:
+            conn.execute("ALTER TABLE clone_positions ADD COLUMN risk_amount REAL")
+
+        pnl_cols = {
+            r["name"] for r in conn.execute("PRAGMA table_info(daily_pnl)").fetchall()
+        }
+        # Prop rules measure the day against starting EQUITY, which differs from
+        # starting balance whenever a position is carried overnight.
+        if "starting_equity" not in pnl_cols:
+            conn.execute("ALTER TABLE daily_pnl ADD COLUMN starting_equity REAL")
+
         if "main_volume" not in cols:
             conn.execute("ALTER TABLE clone_positions ADD COLUMN main_volume REAL")
 
@@ -295,7 +314,7 @@ def insert_signal(event: Dict[str, Any]) -> int:
                 event.get("position_id"),
                 event.get("close_volume"),
                 event.get("close_price"),
-                event.get("timestamp", datetime.utcnow().isoformat()),
+                event.get("timestamp", _utcnow().isoformat()),
                 json.dumps(event),
             ),
         )
@@ -422,18 +441,21 @@ def upsert_account_state(account_id: str, balance: float, equity: float,
         )
         # Initialise daily_pnl row if this is the first check-in today
         conn.execute(
-            """INSERT INTO daily_pnl (account_id, date, starting_balance)
-               VALUES (?,?,?)
+            """INSERT INTO daily_pnl (account_id, date, starting_balance, starting_equity)
+               VALUES (?,?,?,?)
                ON CONFLICT(account_id, date) DO NOTHING""",
-            (account_id, today, balance),
+            (account_id, today, balance, equity),
         )
-        # Refresh PnL % based on current equity vs starting balance
+        # The day is measured against the equity it opened with, which is what a
+        # prop firm's daily loss rule looks at: a position carried overnight is
+        # already part of the account's value this morning.
         row = conn.execute(
-            "SELECT starting_balance FROM daily_pnl WHERE account_id=? AND date=?",
-            (account_id, today),
-        ).fetchone()
-        if row and row["starting_balance"]:
-            pnl_pct = (equity - row["starting_balance"]) / row["starting_balance"] * 100
+            """SELECT starting_balance, starting_equity FROM daily_pnl
+               WHERE account_id=? AND date=?""", (account_id, today)).fetchone()
+        base = (row["starting_equity"] if row and row["starting_equity"]
+                else (row["starting_balance"] if row else None))
+        if base:
+            pnl_pct = (equity - base) / base * 100
             conn.execute(
                 "UPDATE daily_pnl SET current_pnl_pct=? WHERE account_id=? AND date=?",
                 (pnl_pct, account_id, today),
@@ -488,6 +510,16 @@ def get_daily_pnl(account_id: str) -> Optional[Dict[str, Any]]:
 # Clone position tracking
 # ---------------------------------------------------------------------------
 
+def open_risk_total(account_id: str) -> float:
+    """Money at risk across this account's open copies, as sized at entry."""
+    with get_db() as conn:
+        row = conn.execute(
+            """SELECT COALESCE(SUM(risk_amount), 0) AS total FROM clone_positions
+               WHERE account_id=? AND status='OPEN' AND risk_amount IS NOT NULL""",
+            (account_id,)).fetchone()
+        return float(row["total"] or 0.0)
+
+
 def upsert_clone_position(
     account_id: str,
     main_ticket: str,
@@ -499,6 +531,7 @@ def upsert_clone_position(
     sl: Optional[float],
     tp: Optional[float],
     main_volume: Optional[float] = None,
+    risk_amount: Optional[float] = None,
 ):
     """Insert or update a tracked clone position.
 
@@ -510,18 +543,19 @@ def upsert_clone_position(
         conn.execute(
             """INSERT INTO clone_positions
                (account_id, main_ticket, clone_ticket, symbol, direction,
-                volume, main_volume, entry_price, sl, tp)
-               VALUES (?,?,?,?,?,?,?,?,?,?)
+                volume, main_volume, risk_amount, entry_price, sl, tp)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?)
                ON CONFLICT(account_id, main_ticket) DO UPDATE SET
                    clone_ticket=COALESCE(excluded.clone_ticket, clone_ticket),
                    sl=excluded.sl,
                    tp=excluded.tp,
                    main_volume=COALESCE(excluded.main_volume, main_volume),
+                   risk_amount=COALESCE(excluded.risk_amount, risk_amount),
                    -- never clobber a confirmed fill size with a placeholder 0
                    volume=CASE WHEN excluded.volume > 0
                                THEN excluded.volume ELSE volume END""",
             (account_id, main_ticket, clone_ticket, symbol, direction,
-             volume or 0, main_volume, entry_price, sl, tp),
+             volume or 0, main_volume, risk_amount, entry_price, sl, tp),
         )
 
 
@@ -1034,3 +1068,34 @@ def get_account_currencies() -> Dict[str, str]:
     with get_db() as conn:
         return {r["account_id"]: (r["currency"] or "")
                 for r in conn.execute("SELECT account_id, currency FROM account_state")}
+
+
+def get_copy_health(days: int = 7) -> Dict[str, Dict[str, Any]]:
+    """Copies attempted versus filled per account, over the last few days.
+
+    One number that shows an account quietly failing: the dashboard reads it
+    straight onto the card.
+    """
+    with get_db() as conn:
+        rows = conn.execute(
+            """SELECT account_id,
+                      COUNT(*) AS attempted,
+                      SUM(CASE WHEN status='SUCCESS' THEN 1 ELSE 0 END) AS filled,
+                      SUM(CASE WHEN status='FAILED'  THEN 1 ELSE 0 END) AS failed,
+                      SUM(CASE WHEN status IN ('PENDING','DISPATCHED') THEN 1 ELSE 0 END)
+                          AS waiting
+               FROM commands
+               WHERE created_at >= datetime('now', ?)
+               GROUP BY account_id""", (f"-{int(days)} days",)).fetchall()
+    out: Dict[str, Dict[str, Any]] = {}
+    for r in rows:
+        attempted = r["attempted"] or 0
+        out[r["account_id"]] = {
+            "attempted": attempted,
+            "filled":    r["filled"] or 0,
+            "failed":    r["failed"] or 0,
+            "waiting":   r["waiting"] or 0,
+            "rate": round(100 * (r["filled"] or 0) / attempted, 1) if attempted else None,
+            "days": days,
+        }
+    return out

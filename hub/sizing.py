@@ -1,10 +1,8 @@
-"""Position sizing utilities.
+"""Position sizing.
 
-For MT5 clones: Hub sends risk_amount (dollars) + sl_pips to the Executor EA,
-which calculates lots itself using MT5's live tick-value APIs (most accurate).
-
-For MatchTrader clones: Hub calculates lots here using pip_value from
-instruments.yaml (approximate, updated manually as rates drift).
+The Hub sends a risk amount and the stop distance; the Executor turns that into
+lots using MT5's live tick values, which react to the current exchange rate.
+Nothing here guesses a pip value.
 """
 
 from typing import Optional, Tuple
@@ -46,25 +44,6 @@ def calculate_risk_amount(account: AccountConfig) -> Optional[float]:
     if not balance:
         return None
     return balance * account.risk_pct / 100.0
-
-
-def calculate_lots_for_matchtrade(
-    symbol: str,
-    risk_amount: float,
-    sl_pips: float,
-    account: AccountConfig,
-) -> Optional[float]:
-    """
-    Calculate lot size for MatchTrader (Hub-side, uses configured pip value).
-    Returns None if data is missing.
-    """
-    instr = get_instrument(symbol)
-    pip_value_per_lot = instr.get("pip_value_per_lot_usd")
-    if not pip_value_per_lot or sl_pips <= 0:
-        return None
-
-    lots = risk_amount / (sl_pips * pip_value_per_lot)
-    return _clamp_lots(lots, account)
 
 
 def _clamp_lots(lots: float, account: AccountConfig) -> float:

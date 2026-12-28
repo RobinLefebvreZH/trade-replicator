@@ -19,9 +19,9 @@ CLONE_LOGIN = "10000002"
 _tmp = tempfile.mkdtemp()
 _cfg = Path(_tmp) / "config"
 _cfg.mkdir()
-# The suite provisions its own accounts.yaml so it never depends on: or
-# reveals: the installation's private config, and runs the same on CI.
-(_cfg / "accounts.yaml").write_text(f"""
+# The suite provisions its own accounts.yaml so it never depends on, or
+# reveals, the installation's private config, and runs the same on CI.
+_ACCOUNTS_YAML = f"""
 accounts:
   clone_01:
     platform: MT5
@@ -33,7 +33,8 @@ accounts:
     min_lot: 0.01
     lot_step: 0.01
     daily_loss_limit_pct: 5.0
-""")
+"""
+(_cfg / "accounts.yaml").write_text(_ACCOUNTS_YAML)
 (_cfg / "instruments.yaml").write_text((ROOT / "config" / "instruments.yaml").read_text())
 
 os.environ["DB_PATH"] = os.path.join(_tmp, "test.db")
@@ -70,6 +71,10 @@ class HubTest(unittest.TestCase):
                       "account_overrides", "news_tp_backup", "daily_pnl",
                       "account_state", "equity_points"):
                 conn.execute(f"DELETE FROM {t}")
+        # Config is writable from the dashboard now, so restore it per test.
+        (_cfg / "accounts.yaml").write_text(_ACCOUNTS_YAML)
+        os.environ["MAIN_ACCOUNT_LOGIN"] = MAIN_LOGIN
+        main._MAIN_LOGIN = MAIN_LOGIN
         config._runtime_overrides.clear()
         config.load_all()
         main._main_positions.clear()
@@ -486,6 +491,160 @@ class HubTest(unittest.TestCase):
     def test_performance_rejects_an_unknown_account(self):
         self.assertEqual(
             self.c.get("/performance?account=nope", environ_base=LOCAL).status_code, 404)
+
+    # ── account management ───────────────────────────────────────────
+    def test_add_edit_and_remove_an_account(self):
+        r = self.c.post("/accounts", environ_base=LOCAL, json={
+            "id": "clone_02", "login": "10000009", "risk_pct": 0.5,
+            "max_lot": 2.0, "daily_loss_limit_pct": 3.0, "inverse": True})
+        self.assertEqual(r.status_code, 201, r.data)
+        self.assertTrue(config.get_account("clone_02").inverse)
+        self.assertIn("clone_02", [a.id for a in config.get_all_accounts()])
+
+        r = self.c.put("/accounts/clone_02", environ_base=LOCAL, json={
+            "login": "10000009", "risk_pct": 0.75, "inverse": False})
+        self.assertEqual(r.status_code, 200, r.data)
+        self.assertAlmostEqual(config.get_account("clone_02").risk_pct, 0.75)
+
+        listing = self.c.get("/accounts", environ_base=LOCAL).get_json()
+        self.assertIn("clone_02", listing["accounts"])
+        self.assertEqual(listing["main"]["login"], MAIN_LOGIN)
+
+        self.assertEqual(
+            self.c.delete("/accounts/clone_02", environ_base=LOCAL).status_code, 200)
+        self.assertIsNone(config.get_account("clone_02"))
+
+    def test_an_account_cannot_reuse_the_main_login(self):
+        r = self.c.post("/accounts", environ_base=LOCAL,
+                        json={"id": "clone_bad", "login": MAIN_LOGIN})
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("main account", r.get_json()["error"])
+
+    def test_two_accounts_cannot_share_a_login(self):
+        r = self.c.post("/accounts", environ_base=LOCAL,
+                        json={"id": "clone_twin", "login": CLONE_LOGIN})
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("already used", r.get_json()["error"])
+
+    def test_bad_account_names_and_numbers_are_refused(self):
+        for body, expect in (
+            ({"id": "Clone 02", "login": "1"}, "lower-case"),
+            ({"id": "clone_x", "login": "abc"}, "digits only"),
+            ({"id": "clone_x", "login": "10000009", "risk_pct": 99}, "between"),
+            ({"id": "clone_x", "login": "10000009", "min_lot": 5, "max_lot": 1}, "min_lot"),
+        ):
+            r = self.c.post("/accounts", environ_base=LOCAL, json=body)
+            self.assertEqual(r.status_code, 400, body)
+            self.assertIn(expect, r.get_json()["error"])
+
+    def test_removing_an_account_with_open_copies_is_refused(self):
+        self.open_main(pos="7101")
+        self.report(self.checkin()[0]["id"], ticket="7777", volume=0.4)
+        r = self.c.delete(f"/accounts/{ACCT}", environ_base=LOCAL)
+        self.assertEqual(r.status_code, 409)
+        self.assertEqual(r.get_json()["open_positions"], 1)
+        self.assertIsNotNone(config.get_account(ACCT))      # still there
+        # ...and can be forced once the trader has understood why
+        self.assertEqual(
+            self.c.delete(f"/accounts/{ACCT}?force=1", environ_base=LOCAL).status_code, 200)
+
+    def test_main_login_can_be_set_and_is_enforced(self):
+        new_main = "10000055"
+        self.assertEqual(
+            self.c.patch("/main-account", environ_base=LOCAL,
+                         json={"login": new_main}).status_code, 200)
+        self.assertEqual(config.get_main_login(), new_main)
+        # the old main login may no longer publish
+        r = self.signal(event_type="OPEN", symbol="EURUSD", direction="BUY", volume=1,
+                        entry_price=1.1, sl=1.09, ticket_id="1", position_id="1",
+                        event_id=f"{MAIN_LOGIN}-2-2")
+        self.assertEqual(r["status"], "wrong_account")
+        self.c.patch("/main-account", environ_base=LOCAL, json={"login": MAIN_LOGIN})
+
+    def test_main_login_cannot_be_an_existing_clone(self):
+        r = self.c.patch("/main-account", environ_base=LOCAL, json={"login": CLONE_LOGIN})
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("cannot be both", r.get_json()["error"])
+
+    # ── risk, health and settings ────────────────────────────────────
+    def test_concurrent_risk_cap_refuses_the_next_copy(self):
+        self.c.patch(f"/accounts/{ACCT}", environ_base=LOCAL,
+                     json={"risk_pct": 1.0, "max_concurrent_risk_pct": 2.5})
+        # Each copy risks 1% of 10,000 = 100. The cap is 250.
+        for i, expect in enumerate([1, 1, 0], start=1):
+            r = self.open_main(pos=f"81{i:02d}")
+            self.assertEqual(r["commands"], expect, f"copy {i}")
+            for cmd in self.checkin():
+                self.report(cmd["id"], ticket=f"95{i:02d}", volume=0.1)
+        self.assertEqual(len(database.get_open_clone_positions(ACCT)), 2)
+
+    def test_closing_a_copy_frees_the_risk_again(self):
+        self.c.patch(f"/accounts/{ACCT}", environ_base=LOCAL,
+                     json={"risk_pct": 1.0, "max_concurrent_risk_pct": 1.5})
+        self.open_main(pos="8201")
+        self.report(self.checkin()[0]["id"], ticket="9601", volume=0.1)
+        self.assertEqual(self.open_main(pos="8202")["commands"], 0)   # at the cap
+
+        self.signal(event_type="CLOSE", symbol="EURUSD", position_id="8201",
+                    ticket_id="c1", volume=1.0, close_volume=1.0)
+        for cmd in self.checkin():
+            self.report(cmd["id"], ticket="9601", volume=0.1)
+        self.assertEqual(self.open_main(pos="8203")["commands"], 1)   # room again
+
+    def test_daily_limit_measures_the_day_from_starting_equity(self):
+        """A position carried overnight is already part of this morning's value."""
+        with database.get_db() as conn:                   # start the day fresh
+            conn.execute("DELETE FROM daily_pnl")
+        self.checkin(balance=10000.0, equity=9500.0)      # 500 open loss at open
+        pnl = database.get_daily_pnl(ACCT)
+        self.assertAlmostEqual(pnl["starting_equity"], 9500.0)
+        self.assertAlmostEqual(pnl["current_pnl_pct"], 0.0)
+
+        self.checkin(balance=10000.0, equity=9405.0)      # down 1% on the day
+        self.assertAlmostEqual(database.get_daily_pnl(ACCT)["current_pnl_pct"], -1.0, places=2)
+
+    def test_connection_check_reports_what_the_hub_has_heard(self):
+        r = self.c.get(f"/accounts/{ACCT}/check", environ_base=LOCAL).get_json()
+        self.assertTrue(r["checked_in"])
+        self.assertEqual(r["expected_login"], CLONE_LOGIN)
+
+        self.open_main(pos="8301")
+        cmd = self.checkin()[0]
+        self.report(cmd["id"], status="FAILED", ticket="", msg="Open failed: 10019 No money")
+        r = self.c.get(f"/accounts/{ACCT}/check", environ_base=LOCAL).get_json()
+        self.assertFalse(r["ok"])
+        self.assertEqual(r["health"]["failed"], 1)
+        self.assertTrue(any("failed" in p for p in r["problems"]))
+        self.assertEqual(
+            self.c.get("/accounts/nope/check", environ_base=LOCAL).status_code, 404)
+
+    def test_copy_health_on_the_account(self):
+        self.open_main(pos="8401")
+        self.report(self.checkin()[0]["id"], ticket="9701", volume=0.1)
+        acct = self.c.get("/status", environ_base=LOCAL).get_json()["accounts"][0]
+        self.assertEqual(acct["health"]["attempted"], 1)
+        self.assertEqual(acct["health"]["filled"], 1)
+        self.assertEqual(acct["health"]["rate"], 100.0)
+
+    def test_settings_are_written_and_validated(self):
+        r = self.c.patch("/settings", environ_base=LOCAL,
+                         json={"NEWS_WINDOW_MINUTES": "7", "HUB_PORT": "5005"})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.get_json()["needs_restart"], ["HUB_PORT"])
+        self.assertEqual(os.environ["NEWS_WINDOW_MINUTES"], "7")
+        self.assertEqual(news_guard._window().total_seconds(), 7 * 60)
+
+        shown = self.c.get("/settings", environ_base=LOCAL).get_json()["settings"]
+        self.assertEqual(shown["NEWS_WINDOW_MINUTES"]["value"], "7")
+        self.assertEqual(shown["EQUITY_KEEP_DAYS"]["value"], "30")   # the default in force
+        self.assertEqual(shown["ALERT_TELEGRAM_TOKEN"]["value"], "")  # secrets are not returned
+
+        bad = self.c.patch("/settings", environ_base=LOCAL, json={"NEWS_WINDOW_MINUTES": "999"})
+        self.assertEqual(bad.status_code, 400)
+        self.assertIn("between", bad.get_json()["error"])
+        self.assertEqual(
+            self.c.patch("/settings", environ_base=LOCAL, json={"PATH": "/evil"}).status_code, 400)
+        os.environ.pop("NEWS_WINDOW_MINUTES", None)
 
     def test_dashboard_served(self):
         r = self.c.get("/", environ_base=LOCAL)

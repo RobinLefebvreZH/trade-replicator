@@ -17,7 +17,6 @@ class EventType(str, Enum):
 
 class Platform(str, Enum):
     MT5 = "MT5"
-    MATCHTRADE = "MATCHTRADE"
 
 
 class CommandStatus(str, Enum):
@@ -57,6 +56,8 @@ class AccountConfig:
     min_lot: float = 0.01
     lot_step: float = 0.01
     daily_loss_limit_pct: float = 5.0
+    # Refuse a copy that would push total risk on open copies past this.
+    max_concurrent_risk_pct: Optional[float] = None
     credentials: Optional[Dict[str, Any]] = None
     terminal_path: Optional[str] = None
     symbol_prefix: str = ""

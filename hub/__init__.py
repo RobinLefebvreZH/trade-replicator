@@ -12,7 +12,10 @@ correct place for this.
 
 from pathlib import Path
 
-ENV_PATH = Path(__file__).resolve().parent.parent / ".env"
+import os
+
+ENV_PATH = Path(os.getenv("ENV_FILE")
+                or Path(__file__).resolve().parent.parent / ".env")
 
 try:
     from dotenv import load_dotenv

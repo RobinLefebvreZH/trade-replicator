@@ -27,6 +27,7 @@ accounts:
     min_lot: 0.01
     lot_step: 0.01
     daily_loss_limit_pct: 4.0
+    max_concurrent_risk_pct: 2.0   # refuse a copy that would put more than this at risk at once
     symbol_suffix: ""        # e.g. ".a" or "m" if this broker renames symbols
     symbol_prefix: ""
     symbol_mappings: {}      # e.g. { USDCAD: "USDCAD.a" }
@@ -42,17 +43,3 @@ accounts:
   #   min_lot: 0.01
   #   lot_step: 0.01
   #   daily_loss_limit_pct: 3.0
-
-  # MatchTrader account (stub: needs broker API docs and credentials)
-  # mt_funded_01:
-  #   platform: MATCHTRADE
-  #   enabled: false
-  #   risk_pct: 1.0
-  #   max_lot: 5.0
-  #   min_lot: 0.01
-  #   lot_step: 0.01
-  #   daily_loss_limit_pct: 5.0
-  #   credentials:
-  #     api_key: "YOUR_KEY_HERE"
-  #     api_secret: "YOUR_SECRET_HERE"
-  #     base_url: "https://api.broker.example/v1"

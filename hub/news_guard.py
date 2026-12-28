@@ -19,6 +19,7 @@ monitors it every 30 seconds, and around each event:
 """
 
 import logging
+import os
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -34,8 +35,13 @@ log = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 # Tunables
 # ---------------------------------------------------------------------------
-_WINDOW_BEFORE  = timedelta(minutes=5)
-_WINDOW_AFTER   = timedelta(minutes=5)
+def _window() -> timedelta:
+    """Minutes either side of an event, read on use so the dashboard can change it."""
+    try:
+        minutes = float(os.getenv("NEWS_WINDOW_MINUTES") or 5)
+    except (TypeError, ValueError):
+        minutes = 5
+    return timedelta(minutes=max(0.0, minutes))
 _POLL_SECONDS   = 30      # how often to check the clock against events
 _REFRESH_HOURS  = 6       # how often to re-fetch the calendar
 
@@ -74,7 +80,7 @@ def start():
     t.start()
     log.info(
         "NewsGuard started: ±%d min window around ForexFactory red events",
-        _WINDOW_BEFORE.seconds // 60,
+        int(_window().total_seconds() // 60),
     )
 
 
@@ -218,7 +224,7 @@ def _check_windows():
         event_time = _parse_event_time(event.get("date", ""))
         if event_time is None:
             continue
-        if (event_time - _WINDOW_BEFORE) <= now <= (event_time + _WINDOW_AFTER):
+        if (event_time - _window()) <= now <= (event_time + _window()):
             currency = event.get("country", "").strip().upper()
             if currency:
                 active_currencies.add(currency)

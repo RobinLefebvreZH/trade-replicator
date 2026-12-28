@@ -22,15 +22,22 @@ import os
 import sqlite3
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
+
+def _utcnow():
+    """Naive UTC, matching SQLite's datetime('now')."""
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
 
 from flask import Flask, Response, jsonify, request
 
 from . import alerting, database, news_guard, reconciler
-from .adapters import matchtrade_adapter, mt5_adapter
-from .config import apply_account_override, get_all_accounts, get_account, load_all
+from .adapters import mt5_adapter
+from . import config as config_module
+from .config import (ConfigError, apply_account_override, get_account,
+                     get_all_accounts, load_all)
 from .models import AccountConfig, TradeSignal
 
 # ---------------------------------------------------------------------------
@@ -189,7 +196,7 @@ def _process_signal(raw: dict) -> dict:
         # on event_id is the authority.
         existing = database.find_signal_by_event_id(event_id) or {}
         n = database.count_commands_for_signal(existing.get("id", -1))
-        log.info("Duplicate event_id=%s caught at insert: not re-dispatched", event_id)
+        log.info("Duplicate event_id=%s caught at insert, not re-dispatched", event_id)
         return {"status": "duplicate", "commands": n}
 
     log.info(
@@ -198,7 +205,7 @@ def _process_signal(raw: dict) -> dict:
         signal.direction or "", signal.ticket_id,
     )
 
-    # Handle RECONCILE separately: not fanned out as commands
+    # Handle RECONCILE separately, not fanned out as commands
     if signal.event_type == "RECONCILE_BEGIN":
         with _reconcile_lock:
             _main_positions.clear()
@@ -236,13 +243,7 @@ def _process_signal(raw: dict) -> dict:
             )
             continue
 
-        if account.platform.value == "MT5":
-            cmd_id = mt5_adapter.dispatch(signal, account, signal_id)
-        elif account.platform.value == "MATCHTRADE":
-            cmd_id = matchtrade_adapter.dispatch(signal, account, signal_id)
-        else:
-            log.error("[%s] Unknown platform '%s'", account.id, account.platform)
-            continue
+        cmd_id = mt5_adapter.dispatch(signal, account, signal_id)
 
         if cmd_id is not None:
             dispatched += 1
@@ -255,7 +256,6 @@ def _process_signal(raw: dict) -> dict:
 # Background: check daily loss circuit breaker & stale accounts
 # ---------------------------------------------------------------------------
 
-_RECONCILE_EVERY = int(os.getenv("RECONCILE_EVERY_SECONDS", "300"))
 
 
 def _run_reconcile():
@@ -270,7 +270,6 @@ def _run_reconcile():
     return snapshot
 
 
-_EQUITY_KEEP_DAYS = int(os.getenv("EQUITY_KEEP_DAYS", "30"))
 
 
 def _background_monitor():
@@ -279,7 +278,7 @@ def _background_monitor():
     last_purge = 0.0
     while True:
         time.sleep(30)
-        if time.time() - last_reconcile >= _RECONCILE_EVERY:
+        if time.time() - last_reconcile >= _env_int("RECONCILE_EVERY_SECONDS", 300):
             last_reconcile = time.time()
             try:
                 _run_reconcile()
@@ -288,7 +287,7 @@ def _background_monitor():
         if time.time() - last_purge >= 86400:
             last_purge = time.time()
             try:
-                database.purge_old_equity_points(_EQUITY_KEEP_DAYS)
+                database.purge_old_equity_points(_env_int("EQUITY_KEEP_DAYS", 30))
             except Exception as exc:
                 log.error("Equity purge error: %s", exc)
 
@@ -318,8 +317,8 @@ def _background_monitor():
                 if pnl_pct < -account.daily_loss_limit_pct:
                     database.set_circuit_broken(
                         account.id, True,
-                        f"Daily loss limit breached: {pnl_pct:.2f}% "
-                        f"(limit: -{account.daily_loss_limit_pct}%)",
+                        f"Daily loss limit breached: {pnl_pct:.2f}% of the "
+                        f"day's starting equity (limit: -{account.daily_loss_limit_pct}%)",
                     )
                     alerting.alert(
                         f"Account {account.id} circuit-broken: "
@@ -337,12 +336,18 @@ def _background_monitor():
 _MAX_RETRIES = 3
 _RETRY_BACKOFF = [15, 60, 300]   # seconds between retry attempts
 # How long an Executor may hold a command before we assume it died.
-_DISPATCH_TIMEOUT = int(os.getenv("DISPATCH_TIMEOUT_SECONDS", "120"))
+def _env_int(key: str, default: int) -> int:
+    """Read on use, so a change from the dashboard applies without a restart."""
+    try:
+        return int(float(os.getenv(key) or default))
+    except (TypeError, ValueError):
+        return default
 
 
 def _sweep_stranded_commands():
     """Recover commands an Executor took but never acknowledged."""
-    stale = database.fetch_stale_dispatched(_DISPATCH_TIMEOUT)
+    timeout = _env_int("DISPATCH_TIMEOUT_SECONDS", 120)
+    stale = database.fetch_stale_dispatched(timeout)
     for cmd in stale:
         cmd_id  = cmd["id"]
         acct    = cmd["account_id"]
@@ -361,7 +366,7 @@ def _sweep_stranded_commands():
             database.requeue_command(cmd_id)
             log.warning(
                 "[%s] Command %d stranded in DISPATCHED for >%ds: requeued "
-                "(attempt %d)", acct, cmd_id, _DISPATCH_TIMEOUT, tries + 1,
+                "(attempt %d)", acct, cmd_id, timeout, tries + 1,
             )
 
 
@@ -440,7 +445,7 @@ def _background_retry():
                     _on_command_given_up(cmd)
                     continue
 
-                if account.platform.value == "MT5":
+                if True:
                     # Only flip rows that are STILL failed: a command cancelled
                     # (or otherwise changed) since the fetch must stay as it is.
                     with database.get_db() as conn:
@@ -456,9 +461,6 @@ def _background_retry():
                         "[%s] Retrying command %d (attempt %d)",
                         account_id, cmd["id"], count + 1,
                     )
-                else:
-                    # MatchTrader retry: adapter not yet implemented
-                    pass
         except Exception as exc:
             log.error("Background retry error: %s", exc)
 
@@ -716,6 +718,10 @@ def status():
             "daily_pnl_pct":  pnl.get("current_pnl_pct"),
         })
 
+    health = database.get_copy_health()
+    for entry in account_states:
+        entry["health"] = health.get(entry["id"])
+
     recent_signals  = database.get_recent_signals(10)
     recent_commands = database.get_recent_commands(20)
 
@@ -727,11 +733,172 @@ def status():
     }), 200
 
 
+@app.route("/accounts", methods=["GET"])
+def list_accounts():
+    """Config as stored, for the account editor. Secrets are never returned."""
+    raw = {}
+    for acct_id, cfg in config_module.all_accounts_raw().items():
+        raw[acct_id] = dict(cfg)
+    main_login = config_module.get_main_login()
+    seen = database.get_account_state("__main__") or {}
+    return jsonify({
+        "accounts": raw,
+        "main": {
+            "login": main_login,
+            "configured": bool(main_login),
+            # The main account runs WatcherEA, which posts signals rather than
+            # checking in, so its presence is judged by its last signal.
+            "last_signal": (database.get_recent_signals(1) or [{}])[0].get("received_at"),
+        },
+        "kill_switch": _kill_switch_active(),
+    }), 200
+
+
+@app.route("/accounts", methods=["POST"])
+def create_account():
+    body = request.get_json(force=True, silent=True) or {}
+    account_id = str(body.pop("id", "")).strip().lower()
+    try:
+        cfg = config_module.save_account(account_id, body)
+    except ConfigError as exc:
+        return jsonify({"error": str(exc)}), 400
+    log.info("Account %s added from the dashboard", account_id)
+    return jsonify({"ok": True, "id": account_id, "config": cfg}), 201
+
+
+@app.route("/accounts/<account_id>", methods=["PUT"])
+def update_account(account_id: str):
+    body = request.get_json(force=True, silent=True) or {}
+    body.pop("id", None)
+    if not config_module.get_account_raw(account_id):
+        return jsonify({"error": f"Unknown account: {account_id}"}), 404
+    try:
+        cfg = config_module.save_account(account_id, body)
+    except ConfigError as exc:
+        return jsonify({"error": str(exc)}), 400
+    log.info("Account %s edited from the dashboard", account_id)
+    return jsonify({"ok": True, "id": account_id, "config": cfg}), 200
+
+
+@app.route("/accounts/<account_id>", methods=["DELETE"])
+def remove_account(account_id: str):
+    if not config_module.get_account_raw(account_id):
+        return jsonify({"error": f"Unknown account: {account_id}"}), 404
+    # Removing an account with copies open would leave them untracked and
+    # unmanaged on the broker. Pausing is almost always what is meant.
+    open_positions = database.get_open_clone_positions(account_id)
+    if open_positions and not request.args.get("force"):
+        return jsonify({
+            "error": f"{account_id} still has {len(open_positions)} open "
+                     f"position(s). Close them, or pause the account instead.",
+            "open_positions": len(open_positions),
+        }), 409
+    try:
+        config_module.delete_account(account_id)
+    except ConfigError as exc:
+        return jsonify({"error": str(exc)}), 400
+    log.warning("Account %s removed from the dashboard", account_id)
+    return jsonify({"ok": True, "id": account_id}), 200
+
+
+@app.route("/main-account", methods=["PATCH"])
+def set_main_account():
+    body = request.get_json(force=True, silent=True) or {}
+    try:
+        login = config_module.set_main_login(body.get("login", ""))
+    except ConfigError as exc:
+        return jsonify({"error": str(exc)}), 400
+    global _MAIN_LOGIN
+    _MAIN_LOGIN = login
+    with _reconcile_lock:
+        _main_positions.clear()        # the old account's positions are not ours
+    _have_snapshot.clear()
+    log.warning("Main account login set to %s from the dashboard", login or "(none)")
+    return jsonify({"ok": True, "login": login}), 200
+
+
+@app.route("/settings", methods=["GET"])
+def get_settings_route():
+    return jsonify({"settings": config_module.get_settings()}), 200
+
+
+@app.route("/settings", methods=["PATCH"])
+def patch_settings():
+    body = request.get_json(force=True, silent=True) or {}
+    try:
+        changed = config_module.set_settings(body)
+    except ConfigError as exc:
+        return jsonify({"error": str(exc)}), 400
+    needs_restart = [k for k in changed if not config_module.SETTINGS[k]["live"]]
+    log.info("Settings changed from the dashboard: %s", ", ".join(changed))
+    return jsonify({"ok": True, "changed": changed,
+                    "needs_restart": needs_restart}), 200
+
+
+@app.route("/accounts/<account_id>/check", methods=["GET"])
+def check_account(account_id: str):
+    """Is an Executor actually there, on the right login, and trading?
+
+    Adding an account should end with proof rather than hope, so this reports
+    what the Hub has actually heard from that account.
+    """
+    account = get_account(account_id)
+    if not account:
+        return jsonify({"error": f"Unknown account: {account_id}"}), 404
+
+    state = database.get_account_state(account_id) or {}
+    last_seen = state.get("last_seen")
+    seconds = None
+    if last_seen:
+        try:
+            seconds = max(0.0, (_utcnow() - datetime.strptime(
+                last_seen, "%Y-%m-%d %H:%M:%S")).total_seconds())
+        except (ValueError, TypeError):
+            seconds = None
+
+    checked_in = seconds is not None and seconds < 120
+    health = database.get_copy_health().get(account_id, {})
+    problems = []
+    if not last_seen:
+        problems.append("No Executor has ever checked in for this account. "
+                        "Attach ExecutorEA with InpAccountID = " + account_id + ".")
+    elif not checked_in:
+        problems.append(f"Last check-in was {int(seconds)}s ago. The terminal is "
+                        f"closed, offline, or Algo Trading is off.")
+    if state.get("dry_run"):
+        problems.append("Dry run is on: commands are logged, no orders are placed.")
+    if not account.enabled:
+        problems.append("Copying is paused for this account in the dashboard.")
+    if state.get("circuit_broken"):
+        problems.append("The circuit breaker has tripped: " +
+                        str(state.get("broken_reason") or ""))
+    if _kill_switch_active():
+        problems.append("The kill switch is on, so no account is being copied to.")
+    if health.get("failed"):
+        problems.append(f"{health['failed']} command(s) failed in the last 7 days.")
+
+    return jsonify({
+        "account_id":     account_id,
+        "ok":             checked_in and not problems,
+        "checked_in":     checked_in,
+        "seconds_ago":    None if seconds is None else int(seconds),
+        "expected_login": account.login,
+        "ea_version":     state.get("ea_version"),
+        "dry_run":        (None if state.get("dry_run") is None
+                           else bool(state.get("dry_run"))),
+        "balance":        state.get("balance"),
+        "currency":       state.get("currency"),
+        "health":         health,
+        "problems":       problems,
+    }), 200
+
+
 @app.route("/accounts/<account_id>", methods=["PATCH"])
 def patch_account(account_id: str):
     """Update runtime account config from the dashboard."""
     body = request.get_json(force=True, silent=True) or {}
-    allowed = {"enabled", "inverse", "risk_pct", "daily_loss_limit_pct"}
+    allowed = {"enabled", "inverse", "risk_pct", "daily_loss_limit_pct",
+               "max_concurrent_risk_pct"}
     patch = {k: v for k, v in body.items() if k in allowed}
     if not patch:
         return jsonify({"error": "No valid fields provided"}), 400
@@ -739,7 +906,8 @@ def patch_account(account_id: str):
     # Server-side bounds. The dashboard enforces min/max in the browser only,
     # so nothing stopped a caller setting risk_pct to 100.
     for field, lo, hi in (("risk_pct", 0.01, 10.0),
-                          ("daily_loss_limit_pct", 0.1, 50.0)):
+                          ("daily_loss_limit_pct", 0.1, 50.0),
+                          ("max_concurrent_risk_pct", 0.01, 50.0)):
         if field in patch:
             try:
                 val = float(patch[field])
@@ -843,7 +1011,7 @@ def performance():
         "curve":     _curve_and_drawdown(database.get_daily_net(account)),
         "balances":  bases,
         "currencies": database.get_account_currencies(),
-        "generated_at": datetime.utcnow().isoformat(timespec="seconds") + "Z",
+        "generated_at": _utcnow().isoformat(timespec="seconds") + "Z",
     }), 200
 
 
@@ -861,7 +1029,7 @@ def export_trades():
     writer.writeheader()
     for r in rows:
         writer.writerow(r)
-    stamp = datetime.utcnow().strftime("%Y%m%d")
+    stamp = _utcnow().strftime("%Y%m%d")
     name = f"trades-{account or 'all'}-{period}-{stamp}.csv"
     return Response(out.getvalue(), mimetype="text/csv",
                     headers={"Content-Disposition": f'attachment; filename="{name}"'})
@@ -870,7 +1038,7 @@ def export_trades():
 @app.route("/export/performance.json", methods=["GET"])
 def export_performance():
     data = performance()[0].get_json()
-    stamp = datetime.utcnow().strftime("%Y%m%d")
+    stamp = _utcnow().strftime("%Y%m%d")
     name = f"performance-{data.get('account') or 'all'}-{stamp}.json"
     return Response(json.dumps(data, indent=2), mimetype="application/json",
                     headers={"Content-Disposition": f'attachment; filename="{name}"'})

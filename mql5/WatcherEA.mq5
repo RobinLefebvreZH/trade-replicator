@@ -44,7 +44,7 @@ long     g_seq          = 0;
 //--- Outbound signal queue.
 //    OnTradeTransaction only ever appends here; all HTTP happens in OnTimer.
 //    WebRequest is synchronous and MT5 delivers trade transactions serially,
-//    so sending inline could stall: and ultimately drop: trade events
+//    so sending inline could stall, and ultimately drop, trade events
 //    exactly when the market is moving fastest.
 string   g_queue[];
 int      g_queueTries[];

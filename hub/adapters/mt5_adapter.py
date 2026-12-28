@@ -14,9 +14,10 @@ to risk-% sizing, so raw volume cannot be copied directly).
 import logging
 from typing import Any, Dict, Optional, Tuple
 
-from .. import database, news_guard
+from .. import alerting, database, news_guard
 from ..config import get_instrument, resolve_symbol
-from ..database import get_clone_position, insert_command, upsert_clone_position
+from ..database import (get_clone_position, insert_command, open_risk_total,
+                         upsert_clone_position)
 from ..models import AccountConfig, TradeSignal
 from ..sizing import calculate_risk_amount, get_sl_pips
 
@@ -37,6 +38,13 @@ def dispatch(
 
     if payload is None:
         return None
+
+    if cmd_type == "OPEN":
+        refusal = _concurrent_risk_refusal(account, payload.get("risk_amount"))
+        if refusal:
+            log.warning("[%s] %s", account.id, refusal)
+            alerting.alert(f"{account.id}: copy not taken. {refusal}", level="WARN")
+            return None
 
     cmd_id = insert_command(
         signal_id=signal_id,
@@ -190,7 +198,7 @@ def _build_payload(
         sl, tp = signal.sl, signal.tp
         placed = database.find_command_payload(account.id, "PENDING_PLACE", signal.ticket_id)
         if placed is None:
-            log.info("[%s] PENDING_MODIFY for %s: order was never copied: skipped",
+            log.info("[%s] PENDING_MODIFY for %s: order was never copied, skipped",
                      account.id, signal.ticket_id)
             return ("PENDING_MODIFY", None, False)
         if _was_inverted(account, signal.direction, placed.get("direction")):
@@ -248,6 +256,25 @@ def _sl_distance(symbol: str, sl_pips: Optional[float]) -> float:
 # ---------------------------------------------------------------------------
 # Inversion logic
 # ---------------------------------------------------------------------------
+
+def _concurrent_risk_refusal(account: AccountConfig,
+                             new_risk: Optional[float]) -> Optional[str]:
+    """Why this copy must not be opened, if total open risk would be too high.
+
+    risk_pct caps one trade. Without this, five copies at 0.5 percent put 2.5
+    percent at risk at once, and the daily loss limit only notices afterwards.
+    """
+    cap_pct = account.max_concurrent_risk_pct
+    if not cap_pct or not account.current_balance:
+        return None
+    cap = account.current_balance * cap_pct / 100.0
+    already = open_risk_total(account.id)
+    if already + (new_risk or 0.0) <= cap:
+        return None
+    return (f"open risk would reach {already + (new_risk or 0.0):.2f} of a "
+            f"{cap:.2f} cap ({cap_pct}% of balance); {already:.2f} is already at "
+            f"risk on open copies")
+
 
 def _maybe_invert(
     account: AccountConfig,
@@ -361,6 +388,7 @@ def _update_position_tracking(signal: TradeSignal, account: AccountConfig):
             account_id=account.id,
             main_ticket=main_ticket,
             clone_ticket=None,
+            risk_amount=calculate_risk_amount(account),
             # The clone's own size is not known until the Executor reports a
             # fill. This used to be seeded with the MASTER's volume, which is
             # a different number entirely, and was then overwritten with 0.

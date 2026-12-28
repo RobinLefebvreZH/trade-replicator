@@ -1,6 +1,8 @@
 # Secrets and per-installation configuration
 .env
 config/accounts.yaml
+config/accounts.yaml.bak
+config/accounts.yaml.tmp
 
 # Runtime state
 data/

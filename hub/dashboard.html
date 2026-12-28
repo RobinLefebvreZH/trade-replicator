@@ -121,6 +121,41 @@
   .kv .k{font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:var(--quiet)}
   .kv .v{font-size:18px;font-weight:600;line-height:1.2}
   .kv .v small{font-size:12px;font-weight:500;color:var(--quiet);margin-left:3px}
+  /* The main account is watched, never traded by the Hub: red frame, crown. */
+  .card.main{border-color:var(--bad);box-shadow:0 0 0 1px var(--bad),var(--shadow)}
+  .card.main[aria-selected="true"]{box-shadow:0 0 0 2px var(--bad),var(--shadow)}
+  .crown{width:16px;height:12px;flex:none;color:var(--bad)}
+  .card.add{display:grid;place-items:center;text-align:center;border-style:dashed;
+    color:var(--mid);min-height:150px}
+  .card.add:hover{border-color:var(--ink);color:var(--ink)}
+  .card.add .plus{font-size:22px;line-height:1;margin-bottom:6px}
+  .form-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px 12px}
+  .field{display:flex;flex-direction:column;gap:4px}
+  .field label{font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:var(--quiet)}
+  .field input,.field select{font:inherit;padding:7px 9px;border:1px solid var(--line-strong);
+    border-radius:8px;background:#fff;color:var(--ink);min-height:34px;width:100%}
+  .field input:focus,.field select:focus{outline:2px solid var(--focus);outline-offset:-1px}
+  .field .hint{font-size:11px;color:var(--quiet)}
+  .form-actions{display:flex;gap:8px;margin-top:14px;flex-wrap:wrap;align-items:center}
+  .form-actions .right{margin-left:auto;display:flex;gap:8px}
+  .formerr{color:var(--bad);font-size:13px;margin-top:10px}
+  .field textarea{font:inherit;padding:8px 9px;border:1px solid var(--line-strong);
+    border-radius:8px;background:#fff;color:var(--ink);width:100%;resize:vertical}
+  .field textarea:focus{outline:2px solid var(--focus);outline-offset:-1px}
+  details.advanced{margin-top:12px;border-top:1px solid var(--line);padding-top:10px}
+  details.advanced summary{cursor:pointer;font-size:12px;color:var(--mid);
+    text-transform:uppercase;letter-spacing:.06em}
+  details.advanced summary:hover{color:var(--ink)}
+
+  .health{display:flex;align-items:center;gap:8px;margin-top:10px;font-size:12px;color:var(--mid)}
+  .bar{flex:1;height:5px;border-radius:3px;background:#edeff2;overflow:hidden;max-width:120px}
+  .bar i{display:block;height:100%;background:var(--ok)}
+  .bar i.warn{background:var(--warn)} .bar i.bad{background:var(--bad)}
+  .checkout{margin-top:10px;border:1px solid var(--line);border-radius:var(--radius);
+    padding:10px 12px;font-size:13px;background:#fafbfc}
+  .checkout ul{margin:6px 0 0 16px;color:var(--mid)}
+  .checkout li{margin-bottom:3px}
+
   .ctrls{display:flex;flex-wrap:wrap;gap:8px;align-items:center;
          border-top:1px solid var(--line);margin-top:14px;padding-top:12px}
   .ctrl-row{display:flex;align-items:center;gap:8px;width:100%}
@@ -382,6 +417,7 @@
   <div class="dtabs">
     <button id="tab-performance" aria-selected="true" onclick="showTab('performance')">Performance</button>
     <button id="tab-documents"   aria-selected="false" onclick="showTab('documents')">Documents</button>
+    <button id="tab-settings"    aria-selected="false" onclick="showTab('settings')">Settings</button>
     <button id="tab-about"       aria-selected="false" onclick="showTab('about')">System</button>
   </div>
   <div class="dbody">
@@ -428,6 +464,18 @@
         <span>Every realised close, for your own spreadsheet.</span></span></a>
       <p class="muted" style="font-size:13px">Config lives in <code>config/accounts.yaml</code>
         and <code>.env</code> on this machine; neither is served here.</p>
+    </div>
+
+    <div class="dsec" id="sec-settings">
+      <p class="muted" style="margin-bottom:14px">Everything here is written to
+        <code>.env</code> on this machine. Values marked "after restart" are read
+        once when the Hub starts.</p>
+      <div id="settings-form"></div>
+      <div class="formerr" id="s-err"></div>
+      <div class="form-actions">
+        <button class="primary" onclick="saveSettings()">Save settings</button>
+        <button class="quiet" onclick="loadSettings()">Reload</button>
+      </div>
     </div>
 
     <div class="dsec" id="sec-about">
@@ -485,8 +533,8 @@ function toast(msg, kind) {
 }
 
 // ── state ───────────────────────────────────────────────────────────────────
-let S = {accounts: [], kill: false, news: {}, signals: [], selected: null,
-         hours: 24, series: [], newsOpen: false, lastSignalAt: null};
+let S = {accounts: [], raw: {}, main: {}, kill: false, news: {}, signals: [],
+         selected: null, hours: 24, series: [], newsOpen: false, lastSignalAt: null};
 
 // ── status bar ──────────────────────────────────────────────────────────────
 function renderStatus() {
@@ -645,14 +693,125 @@ function renderPositions(data) {
 }
 
 // ── account cards ───────────────────────────────────────────────────────────
+const CROWN = `<svg class="crown" viewBox="0 0 24 18" fill="currentColor" aria-hidden="true">
+  <path d="M2 16h20l1.4-11.3-5.6 4L12 1 6.2 8.7.6 4.7z"/></svg>`;
+
+function mainCard() {
+  const m = S.main || {};
+  const seen = S.lastSignalAt ? 'last event ' + ago(S.lastSignalAt) : 'no events yet';
+  const state = !m.login ? '<span class="chip warn">not set</span>'
+    : S.lastSignalAt && agoSeconds(S.lastSignalAt) < 900
+      ? '<span class="chip ok">publishing</span>'
+      : '<span class="chip warn">quiet</span>';
+  if (editing === '__main__') {
+    return `<div class="card main"><h3>${CROWN} Main account</h3>
+      <div class="sub">WatcherEA publishes from this account. Nothing is ever copied to it.</div>
+      <div class="form-grid" style="margin-top:14px">
+        <div class="field"><label for="m-login">MT5 login</label>
+          <input id="m-login" type="text" inputmode="numeric" value="${esc(m.login || '')}"
+                 placeholder="5056151525">
+          <span class="hint">Must match WatcherEA's InpMainLogin.</span></div>
+      </div>
+      <div class="formerr" id="m-err"></div>
+      <div class="form-actions">
+        <button class="primary" onclick="saveMain()">Save</button>
+        <button class="quiet" onclick="editing=null;renderCards()">Cancel</button>
+      </div></div>`;
+  }
+  return `<div class="card main" role="button" tabindex="0"
+       onclick="editing='__main__';renderCards()"
+       onkeypress="if(event.key==='Enter'){editing='__main__';renderCards()}">
+    <h3>${CROWN} Main account ${state}</h3>
+    <div class="sub">${m.login ? 'login ' + esc(m.login) : 'no login set'} · ${seen}</div>
+    <div class="kv">
+      <div><div class="k">Role</div><div class="v" style="font-size:15px">Watched</div>
+        <div class="s">WatcherEA, read only</div></div>
+      <div><div class="k">Copies to</div><div class="v" style="font-size:15px">
+        ${S.accounts.filter(a => a.enabled).length} account(s)</div>
+        <div class="s">of ${S.accounts.length} configured</div></div>
+    </div>
+    <div class="ctrls"><div class="ctrl-row">
+      <button class="btn-sm" onclick="event.stopPropagation();editing='__main__';renderCards()">
+        Change login</button>
+    </div></div></div>`;
+}
+
+function addCard() {
+  if (editing !== '__new__') {
+    return `<div class="card add" role="button" tabindex="0"
+      onclick="editing='__new__';renderCards()"
+      onkeypress="if(event.key==='Enter'){editing='__new__';renderCards()}">
+      <div><div class="plus">+</div><b>Add an account</b>
+      <div class="sub">A clone that copies the main account</div></div></div>`;
+  }
+  return `<div class="card">${accountForm({}, true)}</div>`;
+}
+
+// One form for adding and for editing: the fields are the same.
+function accountForm(a, isNew) {
+  const v = (k, d) => (a[k] !== undefined && a[k] !== null) ? a[k] : d;
+  return `
+    <h3>${isNew ? 'New account' : 'Edit ' + esc(a.id)}</h3>
+    <div class="sub">${isNew ? 'ExecutorEA on this account must use the name below as InpAccountID.'
+                             : 'Changes are written to config/accounts.yaml.'}</div>
+    <div class="form-grid" style="margin-top:14px">
+      <div class="field"><label for="f-id">Name</label>
+        <input id="f-id" type="text" value="${esc(v('id',''))}" ${isNew ? '' : 'disabled'}
+               placeholder="clone_02">
+        <span class="hint">Lower case, digits, dash, underscore.</span></div>
+      <div class="field"><label for="f-login">MT5 login</label>
+        <input id="f-login" type="text" inputmode="numeric" value="${esc(v('login',''))}"
+               placeholder="5056151611"></div>
+      <div class="field"><label for="f-risk">Risk % per trade</label>
+        <input id="f-risk" type="number" min="0.01" max="10" step="0.05" value="${v('risk_pct',0.5)}"></div>
+      <div class="field"><label for="f-loss">Daily loss limit %</label>
+        <input id="f-loss" type="number" min="0.1" max="50" step="0.5" value="${v('daily_loss_limit_pct',4)}"></div>
+      <div class="field"><label for="f-min">Min lot</label>
+        <input id="f-min" type="number" min="0.01" step="0.01" value="${v('min_lot',0.01)}"></div>
+      <div class="field"><label for="f-max">Max lot</label>
+        <input id="f-max" type="number" min="0.01" step="0.1" value="${v('max_lot',5)}"></div>
+      <div class="field"><label for="f-suffix">Symbol suffix</label>
+        <input id="f-suffix" type="text" value="${esc(v('symbol_suffix',''))}" placeholder=".a">
+        <span class="hint">If this broker renames symbols.</span></div>
+      <div class="field"><label for="f-concurrent">Max risk at once %</label>
+        <input id="f-concurrent" type="number" min="0.01" max="50" step="0.1"
+               value="${v('max_concurrent_risk_pct','')}" placeholder="off">
+        <span class="hint">Refuse a copy past this total. Blank means no cap.</span></div>
+      <div class="field"><label for="f-mode">Copy mode</label>
+        <select id="f-mode">
+          <option value="same" ${v('inverse',false) ? '' : 'selected'}>Same side</option>
+          <option value="inverse" ${v('inverse',false) ? 'selected' : ''}>Inverse</option>
+        </select></div>
+    </div>
+    <details class="advanced" ${(a.symbol_mappings && Object.keys(a.symbol_mappings).length)
+      ? 'open' : ''}>
+      <summary>Symbol names at this broker</summary>
+      <div class="field" style="margin-top:10px">
+        <label for="f-map">One per line, as MAIN=THIS BROKER</label>
+        <textarea id="f-map" rows="4" placeholder="EURUSD=EURUSD.a&#10;XAUUSD=GOLD"
+          >${esc(Object.entries(v('symbol_mappings', {}) || {})
+                 .map(([k2, v2]) => k2 + '=' + v2).join('\n'))}</textarea>
+        <span class="hint">Only for symbols the suffix cannot fix. The most common
+          reason a copy fails at a new broker.</span>
+      </div>
+    </details>
+    <div class="formerr" id="f-err"></div>
+    <div class="form-actions">
+      <button class="primary" onclick="saveAccount(${isNew ? 'null' : `'${a.id}'`})">
+        ${isNew ? 'Add account' : 'Save changes'}</button>
+      <button class="quiet" onclick="editing=null;renderCards()">Cancel</button>
+      ${isNew ? '' : `<span class="right">
+        <button class="danger btn-sm" onclick="removeAccount('${a.id}')">Remove</button></span>`}
+    </div>`;
+}
+
+let editing = null;
+
 function renderCards() {
   const box = document.getElementById('cards');
-  if (!S.accounts.length) {
-    box.innerHTML = `<div class="panel"><div class="empty">No accounts in
-      <code>config/accounts.yaml</code>.</div></div>`;
-    return;
-  }
-  box.innerHTML = S.accounts.map(a => {
+  box.innerHTML = mainCard() + S.accounts.map(a => {
+    if (editing === a.id) return `<div class="card">${accountForm(
+      {...a, ...(S.raw[a.id] || {})}, false)}</div>`;
     const live = a.last_seen && agoSeconds(a.last_seen) < 90;
     const status = a.circuit_broken ? '<span class="chip bad">circuit broken</span>'
       : !a.enabled ? '<span class="chip">paused</span>'
@@ -674,6 +833,7 @@ function renderCards() {
           <small>limit −${n(a.daily_loss_limit_pct,1)}%</small></div></div>
         <div><div class="k">Risk / trade</div><div class="v">${n(a.risk_pct,2)}<small>%</small></div></div>
       </div>
+      <div class="health" id="health-${a.id}">${healthLine(a)}</div>
       <div class="ctrls" onclick="event.stopPropagation()">
         <div class="ctrl-row">
           <span class="lbl">Copy mode</span>
@@ -695,10 +855,137 @@ function renderCards() {
           <button class="btn-sm" onclick="setEnabled('${a.id}',${!a.enabled})">
             ${a.enabled ? 'Pause copying' : 'Resume copying'}</button>
           ${a.circuit_broken ? `<button class="btn-sm danger" onclick="resetCircuit('${a.id}')">Reset breaker</button>` : ''}
+          <button class="btn-sm" onclick="testAccount('${a.id}')">Test connection</button>
+          <span style="margin-left:auto"><button class="btn-sm quiet"
+            onclick="editing='${a.id}';renderCards()">Edit</button></span>
         </div>
       </div>
     </div>`;
-  }).join('');
+  }).join('') + addCard();
+}
+
+// ── adding, editing and removing accounts ───────────────────────────────────
+const val = id => (document.getElementById(id) || {}).value;
+
+// "EURUSD=EURUSD.a" per line, which is how a broker's rename is usually written down.
+function parseMappings(text) {
+  const out = {};
+  String(text || '').split('\n').forEach(line => {
+    const [from, to] = line.split('=').map(x => (x || '').trim());
+    if (from && to) out[from.toUpperCase()] = to;
+  });
+  return out;
+}
+
+async function saveAccount(existingId) {
+  const body = {
+    id: existingId || String(val('f-id') || '').trim().toLowerCase(),
+    login: String(val('f-login') || '').trim(),
+    risk_pct: parseFloat(val('f-risk')),
+    daily_loss_limit_pct: parseFloat(val('f-loss')),
+    min_lot: parseFloat(val('f-min')),
+    max_lot: parseFloat(val('f-max')),
+    symbol_suffix: val('f-suffix') || '',
+    symbol_mappings: parseMappings(val('f-map')),
+    inverse: val('f-mode') === 'inverse',
+    enabled: true,
+  };
+  const cap = parseFloat(val('f-concurrent'));
+  if (isFinite(cap)) body.max_concurrent_risk_pct = cap;
+  try {
+    if (existingId) await api('PUT', `/accounts/${existingId}`, body);
+    else            await api('POST', '/accounts', body);
+    toast(existingId ? `${existingId} saved` : `${body.id} added. Point ExecutorEA at it `
+          + `with InpAccountID = ${body.id}.`, 'ok');
+    editing = null;
+    await loadConfig();
+    refresh();
+  } catch (e) {
+    const box = document.getElementById('f-err');
+    if (box) box.textContent = e.message; else toast(e.message, 'bad');
+  }
+}
+
+async function removeAccount(id) {
+  if (!confirmTwice(`remove-${id}`, `Remove ${id}? Click again to confirm.`)) return;
+  try {
+    await api('DELETE', `/accounts/${id}`);
+    toast(`${id} removed`, 'ok');
+  } catch (e) {
+    // The Hub refuses while copies are open, which is usually the right answer.
+    if (/open position/.test(e.message) &&
+        confirm(e.message + '\n\nRemove it anyway and stop tracking those copies?')) {
+      try { await api('DELETE', `/accounts/${id}?force=1`); toast(`${id} removed`, 'ok'); }
+      catch (err) { toast(err.message, 'bad'); }
+    } else { toast(e.message, 'bad'); return; }
+  }
+  editing = null;
+  await loadConfig();
+  refresh();
+}
+
+const _pending = {};
+function confirmTwice(key, message) {
+  if (_pending[key]) { delete _pending[key]; return true; }
+  _pending[key] = setTimeout(() => delete _pending[key], 4000);
+  toast(message);
+  return false;
+}
+
+async function saveMain() {
+  try {
+    await api('PATCH', '/main-account', {login: String(val('m-login') || '').trim()});
+    toast('Main account set. WatcherEA must use the same login as InpMainLogin.', 'ok');
+    editing = null;
+    await loadConfig();
+    refresh();
+  } catch (e) {
+    const box = document.getElementById('m-err');
+    if (box) box.textContent = e.message; else toast(e.message, 'bad');
+  }
+}
+
+async function loadConfig() {
+  try {
+    const data = await api('GET', '/accounts');
+    S.raw = data.accounts || {};
+    S.main = data.main || {};
+  } catch (_) {}
+}
+
+function healthLine(a) {
+  const h = a.health;
+  if (!h || !h.attempted) return '<span class="muted">No copies attempted in 7 days</span>';
+  const rate = h.rate == null ? 0 : h.rate;
+  const cls = rate >= 99 ? '' : rate >= 90 ? 'warn' : 'bad';
+  return `<span class="bar"><i class="${cls}" style="width:${Math.max(3, rate)}%"></i></span>
+    <span>${h.filled}/${h.attempted} copied in 7 days</span>
+    ${h.failed ? `<span class="chip bad">${h.failed} failed</span>` : ''}`;
+}
+
+// Adding an account should end with proof, not hope.
+async function testAccount(id) {
+  const box = document.getElementById('health-' + id);
+  box.innerHTML = '<span class="muted">Checking...</span>';
+  try {
+    const r = await api('GET', `/accounts/${id}/check`);
+    const head = r.ok
+      ? `<span class="chip ok">connected</span>`
+      : `<span class="chip ${r.checked_in ? 'warn' : 'bad'}">${
+          r.checked_in ? 'connected, with warnings' : 'no Executor'}</span>`;
+    const facts = [
+      r.seconds_ago == null ? 'never checked in' : `last check-in ${r.seconds_ago}s ago`,
+      r.ea_version ? 'EA ' + esc(r.ea_version) : null,
+      r.expected_login ? 'login ' + esc(r.expected_login) : null,
+      r.dry_run === true ? 'dry run' : r.dry_run === false ? 'live' : null,
+      r.balance != null ? n(r.balance) + ' ' + esc(r.currency || '') : null,
+    ].filter(Boolean).join(' · ');
+    box.innerHTML = `<div class="checkout">${head} ${facts}
+      ${r.problems.length ? `<ul>${r.problems.map(x => `<li>${esc(x)}</li>`).join('')}</ul>` : ''}
+      </div>`;
+  } catch (e) {
+    box.innerHTML = `<div class="checkout"><span class="chip bad">check failed</span> ${esc(e.message)}</div>`;
+  }
 }
 
 function selectAccount(id) { S.selected = id; renderCards(); loadChart(); }
@@ -931,8 +1218,8 @@ async function refresh() {
     S.news = news;
     if (!S.selected && S.accounts.length) { S.selected = S.accounts[0].id; loadChart(); }
 
-    const editing = document.activeElement && document.activeElement.tagName === 'INPUT';
-    if (!editing) renderCards();
+    const typing = document.activeElement && document.activeElement.tagName === 'INPUT';
+    if (!typing) renderCards();
     renderPositions(positions);
     renderStatus();
     renderSetup();
@@ -959,11 +1246,12 @@ function closeDrawer() {
 addEventListener('keydown', e => { if (e.key === 'Escape') closeDrawer(); });
 
 function showTab(name) {
-  ['performance','documents','about'].forEach(t => {
+  ['performance','documents','settings','about'].forEach(t => {
     document.getElementById('sec-' + t).classList.toggle('on', t === name);
     document.getElementById('tab-' + t).setAttribute('aria-selected', String(t === name));
   });
   if (name === 'about') renderAbout();
+  if (name === 'settings') loadSettings();
 }
 
 document.querySelectorAll('#periods button').forEach(b => b.onclick = () => {
@@ -1162,10 +1450,63 @@ try {                                   // Chrome's print preview path
 } catch (_) {}
 
 const acctQ = () => P.account ? `&account=${encodeURIComponent(P.account)}` : '';
+// ── settings ────────────────────────────────────────────────────────────────
+const SETTING_GROUPS = [
+  ['Alerts', ['ALERT_TELEGRAM_TOKEN', 'ALERT_TELEGRAM_CHAT_ID', 'ALERT_WEBHOOK_URL']],
+  ['Behaviour', ['NEWS_WINDOW_MINUTES', 'DISPATCH_TIMEOUT_SECONDS',
+                 'RECONCILE_EVERY_SECONDS', 'EQUITY_KEEP_DAYS']],
+  ['Network', ['HUB_HOST', 'HUB_PORT', 'HUB_AUTH_TOKEN']],
+];
+
+async function loadSettings() {
+  let data;
+  try { data = (await api('GET', '/settings')).settings || {}; }
+  catch (e) { toast(e.message, 'bad'); return; }
+  S.settings = data;
+  document.getElementById('settings-form').innerHTML = SETTING_GROUPS.map(([title, keys]) => `
+    <h2 style="margin:16px 0 8px">${title}</h2>
+    <div class="form-grid">
+      ${keys.filter(k => data[k]).map(k => {
+        const f = data[k];
+        return `<div class="field">
+          <label for="set-${k}">${esc(f.label)}</label>
+          <input id="set-${k}" type="${f.secret ? 'password' : (f.number ? 'number' : 'text')}"
+                 value="${esc(f.value)}"
+                 placeholder="${f.secret ? (f.is_set ? 'set, leave blank to keep' : 'not set') : ''}">
+          <span class="hint">${f.live ? 'applies immediately' : 'after restart'}</span>
+        </div>`;
+      }).join('')}
+    </div>`).join('');
+}
+
+async function saveSettings() {
+  const body = {};
+  Object.entries(S.settings || {}).forEach(([key, f]) => {
+    const el = document.getElementById('set-' + key);
+    if (!el) return;
+    const value = el.value.trim();
+    // A blank secret means "keep what is there", not "erase it".
+    if (f.secret && !value) return;
+    if (!f.secret && value === String(f.value || '')) return;
+    body[key] = value;
+  });
+  if (!Object.keys(body).length) { toast('Nothing changed'); return; }
+  try {
+    const r = await api('PATCH', '/settings', body);
+    toast(r.needs_restart.length
+      ? `Saved. Restart the Hub for: ${r.needs_restart.join(', ')}`
+      : 'Saved and applied', 'ok');
+    loadSettings();
+  } catch (e) {
+    document.getElementById('s-err').textContent = e.message;
+  }
+}
+
 const exportCsv  = () => { location.href = `/export/trades.csv?period=${P.period}${acctQ()}`; };
 const exportJson = () => { location.href = `/export/performance.json?x=1${acctQ()}`; };
 
-refresh(); loadActivity(); loadNews();
+loadConfig().then(() => { refresh(); });
+loadActivity(); loadNews();
 setInterval(refresh, 4000);
 setInterval(loadActivity, 4000);
 setInterval(loadChart, 60000);
