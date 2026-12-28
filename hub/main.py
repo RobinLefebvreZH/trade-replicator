@@ -21,6 +21,7 @@ import hmac
 import json
 import logging
 import os
+import re
 import sqlite3
 import secrets
 import threading
@@ -526,9 +527,14 @@ _WRITE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 
 # Endpoints the EAs call. They authenticate by token or loopback, never by a
 # session, so a dashboard password must not lock the copier out of its own Hub.
-_EA_PATHS = ("/signal", "/commands/")
+# Matched exactly: a prefix of "/commands/" would also have exempted
+# /commands/ack-all and /commands/<id>/ack, which are things a person does.
+_EA_ROUTES = re.compile(
+    r"^/(signal|commands/[A-Za-z0-9_-]+/pending|commands/\d+/result)$")
 # Reachable without being signed in, so there is a way to sign in at all.
 _OPEN_PATHS = ("/auth/", "/favicon.ico")
+# The sign-in form is a real HTML form, so it posts as a form. Nothing else may.
+_FORM_ROUTES = {"/auth/login", "/auth/logout"}
 _ALLOWED_HOSTS = {h.strip().lower() for h in
                   os.getenv("HUB_ALLOWED_HOSTS", "").split(",") if h.strip()}
 # Bodies are small JSON documents; anything larger is a mistake or an attack.
@@ -594,7 +600,11 @@ def _signed_in() -> bool:
 
 def _host_allowed(host_header: str) -> bool:
     """True when the Host header names this machine, or an allowed name."""
-    host = (host_header or "").split(":")[0].strip().lower()
+    host = (host_header or "").strip().lower()
+    if host.startswith("["):                       # [::1]:5001, an IPv6 literal
+        host = host[1:host.find("]")] if "]" in host else host[1:]
+    else:
+        host = host.split(":")[0]
     if not host:
         return False
     if host in _LOOPBACK or host.endswith(".localhost"):
@@ -618,7 +628,7 @@ def _cross_site_write(req) -> bool:
 
 
 def _is_ea_path(path: str) -> bool:
-    return any(path.startswith(prefix) for prefix in _EA_PATHS)
+    return bool(_EA_ROUTES.match(path or ""))
 
 
 @app.before_request
@@ -629,6 +639,17 @@ def _check_request():
         log.warning("Refused a request for Host %r from %s",
                     request.headers.get("Host"), request.remote_addr)
         return jsonify({"error": "host not allowed"}), 400
+
+    if (request.method in _WRITE_METHODS
+            and request.path not in _FORM_ROUTES
+            and not (request.content_type or "").startswith("application/json")):
+        # Not a judgement about the sender: a browser physically cannot send
+        # this content type to another origin without asking permission first,
+        # so requiring it does not depend on any header being volunteered.
+        log.warning("Refused %s %s with content type %r from %s",
+                    request.method, request.path, request.content_type,
+                    request.remote_addr)
+        return jsonify({"error": "application/json required"}), 415
 
     if _cross_site_write(request):
         log.warning("Refused a cross-site %s %s from %s (origin %r)",
@@ -657,11 +678,15 @@ def _check_request():
         return None
     if request.remote_addr in _LOOPBACK and not os.getenv("HUB_AUTH_LOOPBACK_TOO"):
         return None
-    supplied = (
-        request.headers.get("X-Hub-Token")
-        or request.args.get("token")
-        or ""
-    )
+    supplied = request.headers.get("X-Hub-Token") or ""
+    if not supplied and request.args.get("token"):
+        # Allowed only to open the dashboard the first time, which is the one
+        # moment there is nowhere else to put it. The page then keeps it and
+        # sends it as a header; anywhere else it is refused.
+        if request.path == "/" and request.method == "GET":
+            supplied = request.args["token"]
+        else:
+            return jsonify({"error": "send the token as the X-Hub-Token header"}), 401
     # Constant time, so the token cannot be guessed a character at a time.
     if not hmac.compare_digest(supplied, _AUTH_TOKEN):
         _note_auth_failure(request.remote_addr)
@@ -673,6 +698,29 @@ def _check_request():
 # still take forever, but a locked door is cheaper than arithmetic.
 _auth_failures: dict = {}
 _auth_lock = threading.Lock()
+
+
+# Ten tries, then a quarter of an hour. Guessing a ten-character password at
+# forty attempts an hour is not a plan, and scrypt makes each try cost CPU, so
+# this also stops the sign-in form from being used to burn the machine down.
+_LOGIN_TRIES = int(os.getenv("HUB_LOGIN_TRIES", "10"))
+_LOGIN_LOCK_SECONDS = int(os.getenv("HUB_LOGIN_LOCK_SECONDS", "900"))
+
+
+def _login_backoff(addr: str) -> int:
+    """Seconds this address must wait, or 0 if it may try now."""
+    now = time.time()
+    with _auth_lock:
+        hits = [t for t in _auth_failures.get(addr, []) if now - t < _LOGIN_LOCK_SECONDS]
+        _auth_failures[addr] = hits
+        if len(hits) < _LOGIN_TRIES:
+            return 0
+        return int(_LOGIN_LOCK_SECONDS - (now - hits[-_LOGIN_TRIES]))
+
+
+def _clear_auth_failures(addr: str):
+    with _auth_lock:
+        _auth_failures.pop(addr, None)
 
 
 def _note_auth_failure(addr: str):
@@ -1306,6 +1354,18 @@ def performance():
     }), 200
 
 
+# A symbol or a ticket is whatever the broker calls it, and this file is meant
+# to be opened in Excel and shown to someone. A cell beginning with one of
+# these is a formula there, so it is quoted into being text.
+_CSV_TRIGGERS = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _csv_safe(value):
+    if isinstance(value, str) and value.startswith(_CSV_TRIGGERS):
+        return "'" + value
+    return value
+
+
 @app.route("/export/trades.csv", methods=["GET"])
 def export_trades():
     account = request.args.get("account") or None
@@ -1319,7 +1379,7 @@ def export_trades():
     writer = csv.DictWriter(out, fieldnames=cols, extrasaction="ignore")
     writer.writeheader()
     for r in rows:
-        writer.writerow(r)
+        writer.writerow({k: _csv_safe(v) for k, v in dict(r).items()})
     stamp = _utcnow().strftime("%Y%m%d")
     name = f"trades-{account or 'all'}-{period}-{stamp}.csv"
     return Response(out.getvalue(), mimetype="text/csv",
@@ -1509,6 +1569,13 @@ def auth_login():
     if request.method == "GET":
         return _login_page()
 
+    wait = _login_backoff(request.remote_addr)
+    if wait:
+        log.warning("Sign-in from %s throttled for %ds", request.remote_addr, wait)
+        if request.is_json:
+            return jsonify({"error": f"Too many attempts. Try again in {wait}s."}), 429
+        return _login_page(f"Too many attempts. Try again in {wait} seconds.", 429)
+
     supplied = (request.form.get("password")
                 or (request.get_json(silent=True) or {}).get("password") or "")
     if not _password_matches(supplied):
@@ -1517,7 +1584,8 @@ def auth_login():
         log.warning("Failed dashboard sign-in from %s", request.remote_addr)
         return _login_page("That password was not accepted.", 401)
 
-    session.clear()
+    _clear_auth_failures(request.remote_addr)
+    session.clear()                       # a fresh session id, never a reused one
     session["signed_in"] = True
     session.permanent = True
     database.audit("signed in", address=request.remote_addr)

@@ -24,7 +24,7 @@ trade-replicator/
 ├── config/                accounts.example.yaml · instruments.yaml
 ├── scripts/               start-hub.bat, run-hub.command, install-autostart.ps1, demo.py
 ├── docs/                  security.md (threat model, VPS hardening) · windows-setup.md
-├── tests/                 77 end-to-end tests, no MetaTrader needed
+├── tests/                 85 end-to-end tests, no MetaTrader needed
 └── .github/workflows/     CI: tests on Windows and Linux, secret scan
 ```
 
@@ -168,7 +168,7 @@ settings, and nothing needs restarting.
 
 ## Tested
 
-`python tests/test_hub.py` runs 77 end-to-end tests against a real Flask test
+`python tests/test_hub.py` runs 85 end-to-end tests against a real Flask test
 client and a throwaway SQLite database. No MetaTrader, no network, about one
 second. They cover:
 
@@ -187,7 +187,7 @@ second. They cover:
 | Retry | Retryable errors back off and retry; a cancelled command is never resurrected; non-retryable errors stop at once |
 | Config editing | Add, edit, remove and validate accounts; duplicate logins refused; the main login cannot also be a clone; settings written to `.env` with bounds |
 | Reporting | Performance by period, trade history, CSV and JSON export, activity with latency |
-| Security | Cross-site writes refused, DNS rebinding refused, oversized bodies refused, constant-time token comparison, dashboard password and sessions, audit trail, rate limiting, config written owner-only, non-loopback bind refused without a token |
+| Security | Cross-site writes refused, JSON content type required on writes, DNS rebinding refused including IPv6 literals, oversized bodies refused, constant-time token comparison, dashboard password with sign-in throttling, EA routes matched exactly, forged sessions rejected, CSV export escaped against formula injection, token refused in query strings, audit trail, rate limiting, config owner-only, non-loopback bind refused without a token |
 
 Verified by hand as well: a live Hub driven over HTTP with two accounts, one
 demo and one marked live, through arm, copy, disarm and refuse; the dashboard
@@ -211,7 +211,10 @@ access is written to an append-only audit trail; and the Hub refuses to listen
 on a network address without a token and a deliberate acknowledgement that
 there is no TLS.
 
-What it does not do matters as much, and
+It was then attacked on purpose, which found six holes, including one that
+really worked: a cross-site write with no `Origin` header armed a live account.
+All six are fixed and tested, and `docs/security.md` lists them with what each
+one let through. What it does not do matters as much, and
 **[docs/security.md](docs/security.md)** says so plainly: it does not protect
 against someone with an account on the machine, there is no encryption on the
 wire without a tunnel, and nothing here has been audited. That document also
@@ -231,7 +234,9 @@ carries the VPS hardening steps, which matter more than the application does.
   database and the config. The machine is the security boundary.
 - **No TLS.** Across a network, use an SSH tunnel, a VPN or a TLS proxy. The
   Hub refuses to listen on a network address unless you say you understand that.
-- **Not audited.** The security work is careful, but nobody has attacked it.
+- **Lightly attacked, not audited.** The defences were attacked deliberately
+  and six holes were found and fixed, each with a test named after it. That is
+  not the same as a professional audit.
 - **The news guard needs the internet.** If the ForexFactory calendar cannot be
   downloaded, the guard says so loudly and trades are not protected meanwhile.
 - **Slippage is not modelled.** A copy is placed at market when the command is
@@ -269,7 +274,7 @@ carries the VPS hardening steps, which matter more than the application does.
 
 | Where | Command | What |
 |---|---|---|
-| repo root | `python tests/test_hub.py` | 77 end-to-end tests; no MetaTrader needed |
+| repo root | `python tests/test_hub.py` | 85 end-to-end tests; no MetaTrader needed |
 | repo root | `python scripts/demo.py` | A Hub with simulated accounts, on its own database |
 | repo root | `scripts\start-hub.bat` | Start the Hub on Windows |
 | repo root | `scripts/run-hub.command` | Start the Hub on macOS |

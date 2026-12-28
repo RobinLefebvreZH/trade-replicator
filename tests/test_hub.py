@@ -291,11 +291,11 @@ class HubTest(unittest.TestCase):
                 news_guard._window_currencies = set()
 
     def test_kill_switch(self):
-        self.c.post("/control/kill", environ_base=LOCAL)
+        self.c.post("/control/kill", json={}, environ_base=LOCAL)
         try:
             self.assertEqual(self.open_main(pos="9201")["status"], "killed")
         finally:
-            self.c.post("/control/resume", environ_base=LOCAL)
+            self.c.post("/control/resume", json={}, environ_base=LOCAL)
 
     def test_currency_reported(self):
         st = self.c.get("/status", environ_base=LOCAL).get_json()
@@ -427,7 +427,7 @@ class HubTest(unittest.TestCase):
         data = self.c.get("/activity", environ_base=LOCAL).get_json()
         self.assertEqual([c["id"] for c in data["unacknowledged"]], [cmd["id"]])
 
-        self.c.post(f"/commands/{cmd['id']}/ack", environ_base=LOCAL)
+        self.c.post(f"/commands/{cmd['id']}/ack", json={}, environ_base=LOCAL)
         data = self.c.get("/activity", environ_base=LOCAL).get_json()
         self.assertEqual(data["unacknowledged"], [])
 
@@ -518,7 +518,7 @@ class HubTest(unittest.TestCase):
         self.assertEqual(listing["main"]["login"], MAIN_LOGIN)
 
         self.assertEqual(
-            self.c.delete("/accounts/clone_02", environ_base=LOCAL).status_code, 200)
+            self.c.delete("/accounts/clone_02", json={}, environ_base=LOCAL).status_code, 200)
         self.assertIsNone(config.get_account("clone_02"))
 
     def test_an_account_cannot_reuse_the_main_login(self):
@@ -547,13 +547,13 @@ class HubTest(unittest.TestCase):
     def test_removing_an_account_with_open_copies_is_refused(self):
         self.open_main(pos="7101")
         self.report(self.checkin()[0]["id"], ticket="7777", volume=0.4)
-        r = self.c.delete(f"/accounts/{ACCT}", environ_base=LOCAL)
+        r = self.c.delete(f"/accounts/{ACCT}", json={}, environ_base=LOCAL)
         self.assertEqual(r.status_code, 409)
         self.assertEqual(r.get_json()["open_positions"], 1)
         self.assertIsNotNone(config.get_account(ACCT))      # still there
         # ...and can be forced once the trader has understood why
         self.assertEqual(
-            self.c.delete(f"/accounts/{ACCT}?force=1", environ_base=LOCAL).status_code, 200)
+            self.c.delete(f"/accounts/{ACCT}?force=1", json={}, environ_base=LOCAL).status_code, 200)
 
     def test_main_login_can_be_set_and_is_enforced(self):
         new_main = "10000055"
@@ -945,6 +945,94 @@ class HubTest(unittest.TestCase):
         finally:
             main._RATE_LIMIT = original
             main._rate.clear()
+
+    # ── found by attacking it, kept so they cannot come back ────────────────
+    def test_a_write_must_declare_json(self):
+        """The defence that does not depend on the browser volunteering a header.
+
+        A cross-origin form post or no-cors fetch cannot set this content type
+        without a preflight the Hub never answers, so this is what actually
+        stops a page you visit from arming an account. Found by sending the
+        arm request as a form with no Origin: it used to succeed.
+        """
+        r = self.c.post(f"/accounts/{ACCT}/arm", environ_base=LOCAL,
+                        data='{"confirm_login": "%s"}' % CLONE_LOGIN,
+                        content_type="application/x-www-form-urlencoded")
+        self.assertEqual(r.status_code, 415)
+        self.assertFalse(database.armed_state(ACCT)["armed"])
+
+        r = self.c.post(f"/accounts/{ACCT}/arm", environ_base=LOCAL, data="{}",
+                        content_type="text/plain")
+        self.assertEqual(r.status_code, 415)
+
+    def test_the_sign_in_form_may_still_post_as_a_form(self):
+        self._set_password()
+        r = self.c.post("/auth/login", environ_base=LOCAL,
+                        data={"password": "a-long-test-password"})
+        self.assertIn(r.status_code, (200, 302))
+
+    def test_human_endpoints_under_commands_are_not_ea_endpoints(self):
+        """/commands/ was a prefix, which quietly exempted two human actions."""
+        self._set_password()
+        for path in ("/commands/ack-all", "/commands/7/ack"):
+            r = self.c.post(path, environ_base=LOCAL, json={})
+            self.assertEqual(r.status_code, 401, path)
+        # and the EA's own routes are still open
+        self.assertTrue(main._is_ea_path("/signal"))
+        self.assertTrue(main._is_ea_path(f"/commands/{ACCT}/pending"))
+        self.assertTrue(main._is_ea_path("/commands/42/result"))
+        self.assertFalse(main._is_ea_path("/commands/ack-all"))
+        self.assertFalse(main._is_ea_path("/commands/42/ack"))
+
+    def test_ipv6_loopback_is_this_machine_too(self):
+        """Host: [::1]:5001 was refused, which broke the Hub over IPv6."""
+        for host in ("[::1]:5001", "[::1]", "127.0.0.1:5001", "localhost"):
+            r = self.c.get("/auth/status", environ_base=LOCAL, headers={"Host": host})
+            self.assertEqual(r.status_code, 200, host)
+        r = self.c.get("/auth/status", environ_base=LOCAL,
+                       headers={"Host": "127.0.0.1.evil.example"})
+        self.assertEqual(r.status_code, 400)
+
+    def test_guessing_the_password_is_throttled(self):
+        self._set_password()
+        codes = [self.c.post("/auth/login", environ_base=LOCAL,
+                             json={"password": f"guess-{i}"}).status_code
+                 for i in range(13)]
+        self.assertEqual(codes[0], 401)
+        self.assertIn(429, codes)
+        # Even the right password waits: an attacker cannot outrun the lockout.
+        r = self.c.post("/auth/login", environ_base=LOCAL,
+                        json={"password": "a-long-test-password"})
+        self.assertEqual(r.status_code, 429)
+        main._auth_failures.clear()
+
+    def test_a_token_in_the_url_only_opens_the_page(self):
+        """A token in a query string ends up in history and referrers."""
+        token = os.environ["HUB_AUTH_TOKEN"]
+        remote = {"REMOTE_ADDR": "10.0.0.9"}
+        self.assertEqual(
+            self.c.get(f"/status?token={token}", environ_base=remote).status_code, 401)
+        self.assertEqual(
+            self.c.get("/status", environ_base=remote,
+                       headers={"X-Hub-Token": token}).status_code, 200)
+        self.assertEqual(
+            self.c.get(f"/?token={token}", environ_base=remote).status_code, 200)
+
+    def test_exported_csv_cannot_run_in_excel(self):
+        """Symbols and tickets come from the broker, and this file is opened
+        in Excel and shown to people."""
+        self.assertEqual(main._csv_safe("=cmd|'/C calc'!A1"), "'=cmd|'/C calc'!A1")
+        for hostile in ("@SUM(1+1)", "+1", "-2+3", "\t=1"):
+            self.assertTrue(main._csv_safe(hostile).startswith("'"), hostile)
+        self.assertEqual(main._csv_safe("EURUSD"), "EURUSD")
+        self.assertEqual(main._csv_safe(1.5), 1.5)
+        self.assertIsNone(main._csv_safe(None))
+
+    def test_a_forged_session_cookie_is_rejected(self):
+        self._set_password()
+        r = self.c.get("/status", environ_base=LOCAL,
+                       headers={"Cookie": "tr_session=eyJzaWduZWRfaW4iOnRydWV9"})
+        self.assertEqual(r.status_code, 401)
 
     def test_dashboard_served(self):
         r = self.c.get("/", environ_base=LOCAL)

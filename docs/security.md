@@ -88,6 +88,31 @@ dashboard password if anyone else uses the machine.
 - In MT5, think about where passwords are saved. Anyone at that terminal can
   trade the account whatever this software does.
 
+## What an attack found
+
+The defences above were then attacked deliberately, in an isolated copy, with
+a live-marked account and a dashboard password set. Six things gave way. All
+six are fixed, and each one has a test named after it so it cannot return.
+
+| What worked | Why | Fix |
+|---|---|---|
+| A write with no `Origin` and no `Sec-Fetch-Site`, sent as a form, armed a live account | The cross-site check relied on the browser volunteering a header. Current browsers do send `Origin` on a cross-site form post, but the defence rested on their good manners | Writes must declare `Content-Type: application/json`. A cross-origin form or `no-cors` fetch cannot set that header without a preflight this Hub never answers, so the request cannot physically be made rather than merely being identified |
+| `/commands/ack-all` and `/commands/<id>/ack` worked without signing in | The EA exemption was the prefix `/commands/`, which swallowed two things a person does | The exemption is now an exact pattern: `/signal`, `/commands/<account>/pending`, `/commands/<id>/result` |
+| `=cmd\|'/C calc'!A1` as a symbol landed unescaped in `trades.csv` | Symbols and tickets come from the broker, and that file is made to be opened in Excel and shown to people | Any field starting with `=`, `+`, `-`, `@`, tab or carriage return is quoted into text |
+| 1,195 password guesses a minute, with no lockout | The general rate limit was far above what guessing needs, and each guess also burned scrypt CPU | Ten failures, then fifteen minutes, per address. The right password waits too |
+| `Host: [::1]:5001` was refused | The host check split on `:`, which mangles an IPv6 literal. The Hub was unreachable over IPv6 loopback | Bracketed literals are parsed properly |
+| `?token=` worked on every route | A token in a query string ends up in browser history, referrers and shell history | Accepted only on `GET /`, to open the dashboard once. Everywhere else it must be the `X-Hub-Token` header |
+
+What held: forged session cookies, path traversal in account names, oversized
+bodies, 5,000-character account ids, SQL injection attempts, cross-site writes
+from a browser that behaves normally, and the `Host` allowlist against
+`127.0.0.1.evil.example`.
+
+What is still true by design: any process on the machine can post to the EA
+endpoints on loopback, because that is how the EAs reach the Hub. On a machine
+you share, set `HUB_AUTH_TOKEN`, give it to both EAs, and set
+`HUB_AUTH_LOOPBACK_TOO=1` so loopback has to present it too.
+
 ## Reporting something
 
 If you find a hole, open an issue without the details and say you have one, or
