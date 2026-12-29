@@ -1407,6 +1407,21 @@ def export_trades():
                     headers={"Content-Disposition": f'attachment; filename="{name}"'})
 
 
+@app.route("/export/audit.csv", methods=["GET"])
+def export_audit():
+    """The audit trail as a file, for keeping outside this machine."""
+    rows = database.get_audit(5000)
+    cols = ["at", "address", "action", "target", "detail"]
+    out = io.StringIO()
+    writer = csv.DictWriter(out, fieldnames=cols, extrasaction="ignore")
+    writer.writeheader()
+    for r in rows:
+        writer.writerow({k: _csv_safe(v) for k, v in dict(r).items()})
+    name = f"audit-{_utcnow().strftime('%Y%m%d')}.csv"
+    return Response(out.getvalue(), mimetype="text/csv",
+                    headers={"Content-Disposition": f'attachment; filename="{name}"'})
+
+
 @app.route("/export/performance.json", methods=["GET"])
 def export_performance():
     data = performance()[0].get_json()
@@ -1438,6 +1453,7 @@ def positions():
         filled = bool(row["clone_ticket"]) and (row["volume"] or 0) > 0
         by_main.setdefault(str(row["main_ticket"]), []).append({
             "account_id":   row["account_id"],
+            "symbol":       row["symbol"],
             "clone_ticket": row["clone_ticket"],
             "direction":    row["direction"],
             "volume":       row["volume"],
@@ -1464,7 +1480,8 @@ def positions():
     rows.sort(key=lambda r: str(r["main_ticket"]))
 
     # Clone positions with no master behind them any more.
-    orphans = [{"main_ticket": t, "copies": c} for t, c in sorted(by_main.items())]
+    orphans = [{"main_ticket": t, "symbol": (c[0] or {}).get("symbol"), "copies": c}
+               for t, c in sorted(by_main.items())]
 
     return jsonify({
         "have_snapshot": _have_snapshot.is_set(),
@@ -1544,6 +1561,44 @@ def news_upcoming():
 @app.route("/news/status", methods=["GET"])
 def news_status():
     return jsonify(news_guard.get_status()), 200
+
+
+# The guides live in the repo next to the Hub, so they are readable from the
+# dashboard whether or not this machine has the repo on GitHub, or any network
+# at all. Only this fixed list is served, by name, never a path from the URL.
+_DOCS = {
+    "readme":   ("README.md",              "README"),
+    "windows":  ("docs/windows-setup.md",  "Windows setup"),
+    "security": ("docs/security.md",       "Security notes"),
+}
+
+_DOC_PAGE = """<!doctype html><html><head><meta charset="utf-8"><title>%(title)s</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+ body{font:14px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;background:#f6f7f9;
+      color:#15181d;margin:0;padding:40px 20px}
+ main{max-width:820px;margin:0 auto;background:#fff;border:1px solid #e3e6ea;
+      border-radius:16px;padding:32px 36px}
+ a.back{display:inline-block;margin-bottom:18px;color:#2a5db0;text-decoration:none;font-size:13px}
+ pre{white-space:pre-wrap;word-wrap:break-word;font:13px/1.7 ui-monospace,SFMono-Regular,
+     Menlo,Consolas,monospace;margin:0}
+</style></head><body><main><a class="back" href="/#settings">Back to the dashboard</a>
+<pre>%(body)s</pre></main></body></html>"""
+
+
+@app.route("/doc/<name>", methods=["GET"])
+def serve_doc(name: str):
+    """Serve one of the project's own guides, read from disk."""
+    entry = _DOCS.get(name)
+    if not entry:
+        return jsonify({"error": "unknown document"}), 404
+    path = Path(__file__).resolve().parent.parent / entry[0]
+    if not path.exists():
+        return jsonify({"error": f"{entry[0]} is not next to the Hub"}), 404
+    body = path.read_text(encoding="utf-8", errors="replace")
+    body = body.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    return (_DOC_PAGE % {"title": entry[1], "body": body}, 200,
+            {"Content-Type": "text/html; charset=utf-8"})
 
 
 @app.route("/", methods=["GET"])
