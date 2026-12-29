@@ -36,6 +36,12 @@ accounts:
 (_cfg / "accounts.yaml").write_text(_ACCOUNTS_YAML)
 (_cfg / "instruments.yaml").write_text((ROOT / "config" / "instruments.yaml").read_text())
 
+# Settings, the main login and the dashboard password are all written into
+# .env by the code under test. Without this line that is the REAL .env of
+# whatever checkout the suite is run from: running the tests would rewrite the
+# user's main account login, port and password. It must be set before `hub` is
+# imported, and before any test runs.
+os.environ["ENV_FILE"] = os.path.join(_tmp, "test.env")
 os.environ["DB_PATH"] = os.path.join(_tmp, "test.db")
 os.environ["CONFIG_DIR"] = str(_cfg)
 os.environ["KILL_SWITCH_PATH"] = os.path.join(_tmp, "KILL")
@@ -1033,6 +1039,65 @@ class HubTest(unittest.TestCase):
         r = self.c.get("/status", environ_base=LOCAL,
                        headers={"Cookie": "tr_session=eyJzaWduZWRfaW4iOnRydWV9"})
         self.assertEqual(r.status_code, 401)
+
+    def test_a_close_without_a_ticket_is_still_recorded(self):
+        """Found by a hundred-trade load run: no trade was ever recorded.
+
+        The Executor reported every close with an empty clone_ticket, and the
+        whole bookkeeping block was gated on that field being set. The result
+        was an empty trade history and clone positions that stayed OPEN for
+        ever, which also fed the drift report and the concurrent-risk cap.
+        """
+        self.checkin()
+        self.open_main(pos="6100")
+        for cmd in self.checkin():
+            self.report(cmd["id"], ticket="770", volume=1.0)
+        self.assertEqual(len(database.get_open_clone_positions(ACCT)), 1)
+
+        self.signal(event_type="CLOSE", symbol="EURUSD", ticket_id="6100",
+                    position_id="6100", close_price=1.0935)
+        for cmd in self.checkin():
+            # exactly what DoClose does when the broker already took it out
+            self.c.post(f"/commands/{cmd['id']}/result", environ_base=LOCAL, json={
+                "status": "SUCCESS", "clone_ticket": "", "account_id": ACCT,
+                "volume": 0.0, "profit": 120.0, "swap": -1.0, "commission": -2.0,
+                "close_price": 1.0935, "message": "Already closed"})
+
+        self.assertEqual(database.get_open_clone_positions(ACCT), [],
+                         "the copy must not stay open")
+        trades = database.get_trades(ACCT, "all")
+        self.assertEqual(len(trades), 1, "the trade must reach the record")
+        self.assertAlmostEqual(trades[0]["net"], 117.0, places=2)
+
+    def test_the_suite_never_writes_the_real_env_file(self):
+        """Found on a live machine: running these tests rewrote the user's
+        .env, replacing the real main account login with the placeholder
+        below, setting a dashboard password nobody knew, and changing the
+        port. ENV_FILE must point somewhere disposable before `hub` loads."""
+        self.assertNotEqual(config._env_path().resolve(), (ROOT / ".env").resolve())
+        self.assertTrue(str(config._env_path()).startswith(_tmp))
+        self.c.patch("/settings", environ_base=LOCAL, json={"NEWS_WINDOW_MINUTES": "6"})
+        self.assertIn("NEWS_WINDOW_MINUTES", config._env_path().read_text())
+        os.environ.pop("NEWS_WINDOW_MINUTES", None)
+
+    def test_a_trailing_slash_does_not_lock_the_eas_out(self):
+        """Cost an hour on a live machine: InpHubURL ended in /signal/ , the
+        path missed the EA exemption, the dashboard password answered 401, and
+        the Watcher retried until it gave up and declared the clones out of
+        sync. The two spellings are the same endpoint."""
+        for path in ("/signal/", "/commands/%s/pending/" % ACCT, "/commands/1/result/"):
+            self.assertTrue(main._is_ea_path(path), path)
+        self._set_password()
+        r = self.c.post(f"/commands/{ACCT}/pending/", environ_base=LOCAL,
+                        json={"balance": 10000.0, "equity": 10000.0, "login": CLONE_LOGIN})
+        self.assertEqual(r.status_code, 200, "must reach the handler, not just pass auth")
+        r = self.c.post("/signal/", environ_base=LOCAL, json={
+            "event_type": "CLOSE", "symbol": "EURUSD", "ticket_id": "1",
+            "event_id": eid(), "timestamp": "2026.12.29 10:00:00"})
+        self.assertEqual(r.status_code, 200)
+        # and it still does not let a human endpoint through
+        self.assertEqual(self.c.post("/commands/ack-all/", environ_base=LOCAL,
+                                     json={}).status_code, 401)
 
     def test_dashboard_served(self):
         r = self.c.get("/", environ_base=LOCAL)

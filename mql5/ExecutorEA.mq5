@@ -16,11 +16,11 @@
 //| (most accurate: reacts to live exchange rates).                 |
 //+------------------------------------------------------------------+
 #property copyright "Trade Replicator"
-#property version   "1.50"
+#property version   "1.70"
 #property description "Clone account trade executor. Polls Hub for commands."
 #property strict
 
-#define EA_VERSION "1.60"
+#define EA_VERSION "1.70"
 
 #include <Trade\Trade.mqh>
 #include <Trade\PositionInfo.mqh>
@@ -82,6 +82,10 @@ void CaptureDeal()
     g_haveDeal       = true;
 }
 
+
+// True while this EA is attached but the terminal is on another account.
+bool   g_dormant = false;
+
 //+------------------------------------------------------------------+
 int OnInit()
 {
@@ -93,22 +97,27 @@ int OnInit()
 
     // Guard against the terminal being switched to another account with this
     // EA still attached: it would trade the wrong account.
-    if(InpExpectedLogin > 0 && AccountInfoInteger(ACCOUNT_LOGIN) != InpExpectedLogin)
+    // Wrong account: dormant, not failed. See the note in WatcherEA: a failed
+    // init removes the EA from the chart, which on a single-terminal setup
+    // means re-attaching it after every account switch.
+    if(!LoginMatches())
     {
+        g_dormant = true;
         Alert("ExecutorEA: this terminal is logged into ",
               AccountInfoInteger(ACCOUNT_LOGIN), " but InpExpectedLogin is ",
-              InpExpectedLogin, ". Not starting.");
-        return INIT_FAILED;
+              InpExpectedLogin, ". Dormant until that account is active.");
     }
 
     // On a netting account MT5 merges same-symbol trades into ONE position,
     // so per-copy tracking, partial closes and per-copy SL/TP cannot work.
-    if(!InpAllowNetting &&
+    // Dormant rather than failed, for the same reason as the login guard: the
+    // terminal may be switched to a hedging account a minute later.
+    if(!g_dormant && !InpAllowNetting &&
        AccountInfoInteger(ACCOUNT_MARGIN_MODE) == ACCOUNT_MARGIN_MODE_RETAIL_NETTING)
     {
+        g_dormant = true;
         Alert("ExecutorEA: this is a NETTING account. Copies cannot be tracked "
               "individually here: use a hedging account, or set InpAllowNetting.");
-        return INIT_FAILED;
     }
 
     g_trade.SetExpertMagicNumber(InpMagicNumber);
@@ -120,7 +129,10 @@ int OnInit()
     EventSetMillisecondTimer(InpPollMs);
     g_initOk = true;
 
-    Print("ExecutorEA v1.50 started.",
+    if(g_dormant)
+        return INIT_SUCCEEDED;      // attached and waiting, see the guards above
+
+    Print("ExecutorEA v1.70 started.",
           " Account=", InpAccountID,
           " DryRun=", InpDryRun,
           " Hub=", InpHubBaseURL);
@@ -138,7 +150,39 @@ void OnDeinit(const int reason)
 void OnTimer()
 {
     if(!g_initOk) return;
+
+    // Dormant: never poll, never trade, and wake up by itself when the
+    // terminal is switched back to this account.
+    if(g_dormant)
+    {
+        if(!LoginMatches() || !AccountTypeOk()) return;
+        g_dormant = false;
+        Print("ExecutorEA: account ", AccountInfoInteger(ACCOUNT_LOGIN),
+              " is active again. Resuming.");
+    }
+    else if(!LoginMatches())
+    {
+        g_dormant = true;
+        Print("ExecutorEA: terminal switched to ", AccountInfoInteger(ACCOUNT_LOGIN),
+              ". Going dormant, no orders will be placed.");
+        return;
+    }
+
     PollHub();
+}
+
+//+------------------------------------------------------------------+
+bool LoginMatches()
+{
+    return (InpExpectedLogin <= 0 ||
+            AccountInfoInteger(ACCOUNT_LOGIN) == InpExpectedLogin);
+}
+
+//+------------------------------------------------------------------+
+bool AccountTypeOk()
+{
+    return (InpAllowNetting ||
+            AccountInfoInteger(ACCOUNT_MARGIN_MODE) != ACCOUNT_MARGIN_MODE_RETAIL_NETTING);
 }
 
 //+------------------------------------------------------------------+
@@ -247,7 +291,7 @@ void DispatchCommand(const string j)
     double slDistance  = ParseDbl(j,    "sl_distance");
     double stopLimit   = ParseDbl(j,    "stoplimit_price");
     string mainTicket  = ParseStr(j,    "main_ticket");
-    string cloneTicket = ParseStr(j,    "clone_ticket");
+    string hubTicket   = ParseStr(j,    "clone_ticket");
     string positionId  = ParseStr(j,    "position_id");
     string orderType   = ParseStr(j,    "order_type");
 
@@ -326,7 +370,10 @@ void DispatchCommand(const string j)
 
     bool   success     = false;
     string resultMsg   = "";
-    string cloneTicket = "";
+    // Start from the ticket the Hub already knows. Every Do* below overwrites
+    // it with the ticket it actually acted on, and whatever is left is what
+    // gets reported, so a close is never reported without a ticket.
+    string cloneTicket = hubTicket;
     double closeVolume = 0.0;
 
     if(cmdType == "OPEN")
@@ -517,9 +564,10 @@ bool DoOpen(const string symbol,
 //+------------------------------------------------------------------+
 //| Close full position                                              |
 //+------------------------------------------------------------------+
-bool DoClose(const string mainTicket, const string cloneTicket, string& msg)
+bool DoClose(const string mainTicket, string& cloneTicket, string& msg)
 {
     ulong ticket = FindPosition(mainTicket, cloneTicket);
+    if(ticket != 0) cloneTicket = IntegerToString(ticket);
     if(ticket == 0)
     {
         // Usually our own SL/TP already closed it, or this is a re-send.
@@ -553,7 +601,7 @@ bool DoClose(const string mainTicket, const string cloneTicket, string& msg)
 //+------------------------------------------------------------------+
 //| Partial close                                                    |
 //+------------------------------------------------------------------+
-bool DoPartialClose(const string mainTicket, const string cloneTicket,
+bool DoPartialClose(const string mainTicket, string& cloneTicket,
                      double& closeVol, string& msg)
 {
     ulong ticket = FindPosition(mainTicket, cloneTicket);
@@ -562,6 +610,7 @@ bool DoPartialClose(const string mainTicket, const string cloneTicket,
         msg = "Position not found for key=" + mainTicket;
         return false;
     }
+    cloneTicket = IntegerToString(ticket);
 
     if(!PositionSelectByTicket(ticket)) { msg = "Cannot select position"; return false; }
     string sym    = PositionGetString(POSITION_SYMBOL);
@@ -613,12 +662,13 @@ bool DoPartialClose(const string mainTicket, const string cloneTicket,
 //+------------------------------------------------------------------+
 //| Modify SL/TP on position (or pending order)                     |
 //+------------------------------------------------------------------+
-bool DoModify(const string mainTicket, const string cloneTicket,
+bool DoModify(const string mainTicket, string& cloneTicket,
                double sl, double tp, string& msg)
 {
     ulong posTicket = FindPosition(mainTicket, cloneTicket);
     if(posTicket != 0)
     {
+        cloneTicket = IntegerToString(posTicket);
         if(PositionSelectByTicket(posTicket))
         {
             string sym = PositionGetString(POSITION_SYMBOL);

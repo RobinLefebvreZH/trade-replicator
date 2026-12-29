@@ -1,3 +1,4 @@
+import logging
 import os
 import yaml
 from pathlib import Path
@@ -394,6 +395,10 @@ def set_settings(values: Dict[str, Any]) -> List[str]:
 
 def _write_env(key: str, value: str):
     path = _env_path()
+    # Writing settings is normal; writing them into a checkout that happens to
+    # be on the path is not. Say which file is being changed, every time, so a
+    # stray write is visible in the log instead of being discovered weeks later.
+    logging.getLogger("hub.config").info("Writing %s to %s", key, path)
     lines = path.read_text().splitlines() if path.exists() else []
     out, written = [], False
     for line in lines:

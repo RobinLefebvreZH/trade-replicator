@@ -479,6 +479,11 @@ app = Flask(__name__)
 app.json.compact = True
 app.json.sort_keys = False
 
+# Flask answers 404 for /signal/ when the rule is /signal. An EA's URL input is
+# typed by a person, so the two spellings have to reach the same handler, not
+# just pass the same authentication check.
+app.url_map.strict_slashes = False
+
 # The session cookie is what proves a person signed in, so it is signed with a
 # key that survives restarts (otherwise every restart signs everyone out) and
 # carries the flags that keep other sites from sending it.
@@ -628,7 +633,13 @@ def _cross_site_write(req) -> bool:
 
 
 def _is_ea_path(path: str) -> bool:
-    return bool(_EA_ROUTES.match(path or ""))
+    # A trailing slash is the easiest thing in the world to leave on the end of
+    # a URL typed into an EA input box, and it used to put the request outside
+    # this exemption, where the dashboard password answered 401. The EA then
+    # retried, gave up, and reported the clones out of sync. Treat /signal/ and
+    # /signal as the same endpoint.
+    path = (path or "").rstrip("/") or "/"
+    return bool(_EA_ROUTES.match(path))
 
 
 @app.before_request
@@ -840,7 +851,17 @@ def command_result(cmd_id: int):
 
     database.update_command_result(cmd_id, status, clone_ticket or None, message)
 
-    if status == "SUCCESS" and clone_ticket and account_id:
+    # Bookkeeping must not depend on the Executor echoing a ticket back. An
+    # older EA, or a close of a position the broker had already taken out, can
+    # report success with no ticket at all; the trade still happened, and a
+    # copy left marked OPEN here would leak into the drift report and keep
+    # counting against the concurrent-risk cap forever.
+    if status == "SUCCESS" and account_id and not clone_ticket:
+        log.warning("[%s] Command %d succeeded without a clone ticket. "
+                    "Recording it from the command itself. Update ExecutorEA.",
+                    account_id, cmd_id)
+
+    if status == "SUCCESS" and account_id:
         # Update clone position tracking with the assigned ticket
         with database.get_db() as conn:
             cmd_row = conn.execute(

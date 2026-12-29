@@ -12,7 +12,7 @@
 //| HTTP notifications to the Hub.                                   |
 //+------------------------------------------------------------------+
 #property copyright "Trade Replicator"
-#property version   "1.40"
+#property version   "1.50"
 #property description "Main-account trade event publisher. Read-only: places no orders."
 #property strict
 
@@ -50,28 +50,51 @@ string   g_queue[];
 int      g_queueTries[];
 datetime g_queueNext[];
 
+
+// True while this EA is attached but the terminal is on another account.
+bool   g_dormant = false;
+
 //+------------------------------------------------------------------+
 int OnInit()
 {
     // If the terminal is switched to a clone account with this EA attached,
-    // its copied trades would come back as "new main trades". Refuse to run.
-    if(InpMainLogin > 0 && AccountInfoInteger(ACCOUNT_LOGIN) != InpMainLogin)
+    // its copied trades would come back as "new main trades", so it must not
+    // publish there. Go dormant rather than fail: INIT_FAILED makes MT5
+    // REMOVE the EA from the chart, so on a machine with one terminal, where
+    // the main and clone accounts are switched between, the EA would have to
+    // be re-attached by hand every single time. Dormant means attached,
+    // silent, and watching for the account to come back.
+    if(!LoginMatches())
     {
+        g_dormant = true;
         Alert("WatcherEA: this terminal is logged into ",
               AccountInfoInteger(ACCOUNT_LOGIN), " but InpMainLogin is ",
-              InpMainLogin, ". Not starting.");
-        return INIT_FAILED;
+              InpMainLogin, ". Dormant until that account is active.");
+        EventSetMillisecondTimer(InpFlushMs);
+        return INIT_SUCCEEDED;
     }
 
-    Print("WatcherEA v1.40 started. Hub: ", InpHubURL, " Login: ", AccountInfoInteger(ACCOUNT_LOGIN));
+    BeginWatching();
+    EventSetMillisecondTimer(InpFlushMs);
+    return INIT_SUCCEEDED;
+}
 
+//+------------------------------------------------------------------+
+bool LoginMatches()
+{
+    return (InpMainLogin <= 0 || AccountInfoInteger(ACCOUNT_LOGIN) == InpMainLogin);
+}
+
+//+------------------------------------------------------------------+
+//| Everything that should happen when this EA becomes active        |
+//+------------------------------------------------------------------+
+void BeginWatching()
+{
+    g_dormant = false;
+    Print("WatcherEA v1.50 started. Hub: ", InpHubURL,
+          " Login: ", AccountInfoInteger(ACCOUNT_LOGIN));
     if(InpReconcileOnStart)
         g_reconcileDue = TimeLocal() + (datetime)(InpReconcileDelayMs / 1000);
-
-    // Timer now runs for the lifetime of the EA: it drains the send queue.
-    EventSetMillisecondTimer(InpFlushMs);
-
-    return INIT_SUCCEEDED;
 }
 
 //+------------------------------------------------------------------+
@@ -83,6 +106,22 @@ void OnDeinit(const int reason)
 //+------------------------------------------------------------------+
 void OnTimer()
 {
+    // Dormant: do nothing but watch for the account being switched back.
+    if(g_dormant)
+    {
+        if(!LoginMatches()) return;
+        Print("WatcherEA: account ", AccountInfoInteger(ACCOUNT_LOGIN),
+              " is active again. Resuming.");
+        BeginWatching();
+    }
+    else if(!LoginMatches())
+    {
+        g_dormant = true;
+        Print("WatcherEA: terminal switched to ", AccountInfoInteger(ACCOUNT_LOGIN),
+              ". Going dormant, nothing will be published.");
+        return;
+    }
+
     bool periodic = (InpReconcileEveryMin > 0 && g_nextPeriodicReconcile > 0 &&
                      TimeLocal() >= g_nextPeriodicReconcile);
     if((g_reconcileDue > 0 && TimeLocal() >= g_reconcileDue) || periodic)
