@@ -22,6 +22,7 @@
     --buy:#2a5db0;     --sell:#c2630f;    /* direction is never red/green */
     --focus:#2a5db0;
     --radius:10px;
+    --barh:56px;        /* the sticky top bar: the rail starts below it */
     --shadow:0 1px 2px rgba(20,24,31,.06), 0 1px 1px rgba(20,24,31,.04);
   }
   *{margin:0;padding:0;box-sizing:border-box}
@@ -42,7 +43,7 @@
 
   /* ── status bar ─────────────────────────────────────────────── */
   .statusbar{
-    position:sticky;top:0;z-index:40;background:var(--panel);
+    position:sticky;top:0;z-index:50;background:var(--panel);min-height:var(--barh);
     border-bottom:1px solid var(--line);box-shadow:var(--shadow);
   }
   .statusbar.halted{background:var(--bad-bg);border-bottom-color:#f0b4b4}
@@ -66,6 +67,48 @@
   .chip.warn{background:var(--warn-bg);color:var(--warn)}
   .chip.bad{background:var(--bad-bg);color:var(--bad)}
   .chip.live{background:#2b2b2b;color:#fff}
+
+  /* ── pages and the rail ────────────────────────────────────────────────
+     A left rail on a desktop, a bottom bar on a phone: the shape people
+     already know from a banking app, so nothing has to be learned here. */
+  .rail{position:fixed;left:0;top:var(--barh);bottom:0;width:208px;padding:20px 12px;
+        background:var(--panel);border-right:1px solid var(--line);
+        display:flex;flex-direction:column;gap:2px;z-index:40}
+  .rl{display:block;padding:11px 14px;border-radius:8px;color:var(--mid);
+      text-decoration:none;font-size:14px;font-weight:500}
+  .rl:hover{background:var(--bg);color:var(--ink)}
+  .rl.on{background:var(--ink);color:#fff}
+  .page{display:none}
+  .page.on{display:block}
+  .wrap{max-width:1120px}
+  @media (min-width: 901px){ main.wrap{margin-left:208px;padding-left:32px;padding-right:32px} }
+
+  /* ── the money header ──────────────────────────────────────────────── */
+  .money{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));
+         gap:16px;margin-bottom:32px}
+  .mcard{background:var(--panel);border:1px solid var(--line);border-radius:14px;
+         padding:22px 24px;box-shadow:var(--shadow)}
+  .mtop{display:flex;align-items:center;gap:8px;margin-bottom:14px}
+  .mname{font-weight:600}
+  .mbig{font-size:34px;font-weight:600;letter-spacing:-.02em;line-height:1.1;
+        margin-bottom:18px}
+  .mcur{font-size:14px;font-weight:500;color:var(--quiet);margin-left:8px}
+  .mrow{display:flex;justify-content:space-between;align-items:baseline;
+        padding:7px 0;border-top:1px solid var(--line)}
+  .mlabel{color:var(--quiet);font-size:13px}
+  .mval{font-weight:500}
+  .empty-money{display:flex;align-items:center;justify-content:space-between;gap:16px}
+
+  .subtabs{margin-bottom:24px}
+
+  @media (max-width: 900px){
+    .rail{top:auto;left:0;right:0;bottom:0;width:auto;height:auto;flex-direction:row;
+          padding:6px;border-right:0;border-top:1px solid var(--line);
+          justify-content:space-around}
+    .rl{flex:1;text-align:center;padding:10px 4px;font-size:12px}
+    body{padding-bottom:76px}
+    .mbig{font-size:30px}
+  }
   .setgroup{margin-bottom:22px}
   .setgroup h2{font-size:13px;margin:0 0 8px}
   .setgroup .field{margin-bottom:10px;max-width:340px}
@@ -127,8 +170,41 @@
   .pbody{padding:16px}
   .empty{padding:22px 16px;color:var(--quiet);text-align:center}
 
-  .cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:14px;
-         align-items:start}  /* a short card should not stretch to the tallest one */
+  /* Accounts are full-width horizontal slots, every one the same height, so
+     the eye runs down a single column of identical rows instead of hunting
+     around a mosaic of different-sized cards. */
+  .cards{display:flex;flex-direction:column;gap:16px}
+  .card{display:grid;grid-template-columns:minmax(190px,1fr) minmax(330px,0.9fr) 352px;
+        gap:24px;align-items:center;align-content:center;height:228px;padding:20px 24px}
+  .card > *{min-width:0}
+  .card > h3{grid-column:1;grid-row:1;align-self:end;margin:0;
+             display:flex;flex-wrap:wrap;align-items:center;gap:6px}
+  .card > .sub{grid-column:1;grid-row:2;align-self:start}
+  .card > .kv{grid-column:2;grid-row:1 / span 2;margin:0;gap:10px 18px;
+              grid-template-columns:repeat(3,minmax(0,1fr))}
+  .card > .kv .v{font-size:17px;white-space:nowrap}
+  .card > .kv .v small{display:block;font-size:11px;margin-top:2px}
+  .card > .health{grid-column:1 / span 2;grid-row:3;align-self:center}
+  .card > .ctrls{grid-column:3;grid-row:1 / span 3;margin:0;border:0;padding:0;
+                 display:flex;flex-direction:column;gap:10px;justify-content:center}
+  .card > .ctrls .ctrl-row{margin:0}
+  .card.main > .kv{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .card.add{display:flex;align-items:center;justify-content:center;height:228px}
+  .card .armbar{display:flex;align-items:center;gap:8px;padding:8px 10px;font-size:12px}
+  .card .armbar input{width:130px}
+  /* An account being edited needs the room a form takes. */
+  .card.edit{display:block;height:auto;padding:22px 26px}
+
+  /* Below this the three columns cannot hold their content without wrapping,
+     so each slot becomes a stacked card again. */
+  @media (max-width: 1180px){
+    .card, .card.add{grid-template-columns:1fr;gap:14px;height:auto;min-height:0;display:block}
+    .card > .kv{margin:14px 0}
+    .card > .ctrls{border-top:1px solid var(--line);padding-top:14px;margin-top:14px;
+                   display:block}
+    .card .armbar{flex-wrap:wrap}
+  }
+  }
   .card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
         box-shadow:var(--shadow);padding:16px;cursor:pointer;transition:border-color .12s}
   .card:hover{border-color:var(--line-strong)}
@@ -351,12 +427,49 @@
   </div>
 </div>
 
-<div class="wrap">
+<nav class="rail" id="rail" aria-label="Sections">
+  <a href="#home"        class="rl on" data-page="home">Home</a>
+  <a href="#accounts"    class="rl"    data-page="accounts">Accounts</a>
+  <a href="#performance" class="rl"    data-page="performance">Performance</a>
+  <a href="#activity"    class="rl"    data-page="activity">Activity</a>
+  <a href="#settings"    class="rl"    data-page="settings">Settings</a>
+</nav>
 
-  <section id="setup" style="display:none">
+<main class="wrap">
+
+  <!-- ───────────────── Home: the money, then what is open ─────────────── -->
+  <div class="page on" id="page-home">
+
+    <div class="money" id="money"></div>
+
+    <section>
+      <h2>Open positions</h2>
+      <div class="panel">
+        <div class="phead">
+          <h3 id="pos-title">Mirrored right now</h3>
+          <div class="right"><span class="muted" id="pos-note"></span></div>
+        </div>
+        <div id="positions" class="tscroll"></div>
+      </div>
+    </section>
+
+    <section id="setup" style="display:none">
     <h2>Getting started</h2>
     <div class="panel"><div class="pbody"><ul class="steps" id="steps"></ul></div></div>
   </section>
+
+  </div><!-- /page-home -->
+
+  <!-- ───────────────────────────  Accounts  ───────────────────────────── -->
+  <div class="page" id="page-accounts">
+    <section>
+      <h2>Accounts</h2>
+      <div class="cards" id="cards"></div>
+    </section>
+  </div>
+
+  <!-- ───────────────────────────  Activity  ───────────────────────────── -->
+  <div class="page" id="page-activity">
 
   <section id="alerts-sec" style="display:none">
     <h2>Needs attention</h2>
@@ -370,20 +483,27 @@
   </section>
 
   <section>
-    <h2>Open positions</h2>
+    <h2>Activity</h2>
     <div class="panel">
       <div class="phead">
-        <h3 id="pos-title">Mirrored right now</h3>
-        <div class="right"><span class="muted" id="pos-note"></span></div>
+        <h3>Main events and what each account did</h3>
+        <div class="right muted" id="latency"></div>
       </div>
-      <div id="positions"></div>
+      <div id="activity"></div>
     </div>
   </section>
 
-  <section>
-    <h2>Accounts</h2>
-    <div class="cards" id="cards"></div>
+  <section id="news-sec" style="display:none">
+    <div class="panel"><div class="pbody">
+      <div class="newsbar"><strong>Economic calendar</strong><span class="muted" id="news-src"></span></div>
+      <div class="newslist open" id="newslist"></div>
+    </div></div>
   </section>
+
+  </div><!-- /page-activity -->
+
+  <!-- ─────────────────────────  Performance  ──────────────────────────── -->
+  <div class="page" id="page-performance">
 
   <section>
     <div class="panel">
@@ -406,24 +526,13 @@
     </div>
   </section>
 
-  <section>
-    <h2>Activity</h2>
-    <div class="panel">
-      <div class="phead">
-        <h3>Main events and what each account did</h3>
-        <div class="right muted" id="latency"></div>
-      </div>
-      <div id="activity"></div>
-    </div>
-  </section>
+  <section id="perf-host"></section>
+  </div><!-- /page-performance -->
 
-  <section id="news-sec" style="display:none">
-    <div class="panel"><div class="pbody">
-      <div class="newsbar"><strong>Economic calendar</strong><span class="muted" id="news-src"></span></div>
-      <div class="newslist open" id="newslist"></div>
-    </div></div>
-  </section>
-</div>
+  <!-- ───────────────────────────  Settings  ───────────────────────────── -->
+  <div class="page" id="page-settings"></div>
+
+</main>
 
 <div class="scrim" id="scrim" onclick="closeDrawer()"></div>
 <aside class="drawer" id="drawer" role="dialog" aria-modal="true" aria-label="Profile">
@@ -559,7 +668,10 @@ async function api(method, path, body) {
 
 const esc = s => String(s == null ? '' : s).replace(/[&<>"]/g,
   c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
-const n = (v, d=2) => v == null ? '-' : Number(v).toFixed(d);
+// Grouped thousands: a balance is read, not parsed, and 100412.55 is harder
+// to read at a glance than 100,412.55.
+const n = (v, d=2) => v == null ? '-' :
+  Number(v).toLocaleString(undefined, {minimumFractionDigits: d, maximumFractionDigits: d});
 const clock = s => s ? String(s).replace('T',' ').slice(11,19) : '-';
 const utc = s => s ? new Date(String(s).replace(' ','T') + 'Z') : null;
 
@@ -759,7 +871,7 @@ function mainCard() {
       ? '<span class="chip ok">publishing</span>'
       : '<span class="chip warn">quiet</span>';
   if (editing === '__main__') {
-    return `<div class="card main"><h3>${CROWN} Main account</h3>
+    return `<div class="card edit"><h3>${CROWN} Main account</h3>
       <div class="sub">WatcherEA publishes from this account. Nothing is ever copied to it.</div>
       <div class="form-grid" style="margin-top:14px">
         <div class="field"><label for="m-login">MT5 login</label>
@@ -799,7 +911,7 @@ function addCard() {
       <div><div class="plus">+</div><b>Add an account</b>
       <div class="sub">A clone that copies the main account</div></div></div>`;
   }
-  return `<div class="card">${accountForm({}, true)}</div>`;
+  return `<div class="card edit">${accountForm({}, true)}</div>`;
 }
 
 // One form for adding and for editing: the fields are the same.
@@ -870,9 +982,10 @@ function accountForm(a, isNew) {
 let editing = null;
 
 function renderCards() {
+  renderMoney(S.accounts);
   const box = document.getElementById('cards');
   box.innerHTML = mainCard() + S.accounts.map(a => {
-    if (editing === a.id) return `<div class="card">${accountForm(
+    if (editing === a.id) return `<div class="card edit">${accountForm(
       {...a, ...(S.raw[a.id] || {})}, false)}</div>`;
     const live = a.last_seen && agoSeconds(a.last_seen) < 90;
     const status = a.live && !a.armed ? '<span class="chip bad">live, not armed</span>'
@@ -895,7 +1008,6 @@ function renderCards() {
           ${a.equity_open == null ? '-' : (a.equity_open >= 0 ? '+' : '') + n(a.equity_open)}${cur}</div></div>
         <div><div class="k">Today</div><div class="v">${pct(a.daily_pnl_pct)}
           <small>limit −${n(a.daily_loss_limit_pct,1)}%</small></div></div>
-        <div><div class="k">Risk / trade</div><div class="v">${n(a.risk_pct,2)}<small>%</small></div></div>
       </div>
       <div class="health" id="health-${a.id}">${healthLine(a)}</div>
       <div class="ctrls" onclick="event.stopPropagation()">
@@ -1345,21 +1457,12 @@ async function refresh() {
 // ── profile drawer ──────────────────────────────────────────────────────────
 let P = {period: '30d', account: null, data: null};
 
-function openDrawer() {
-  document.getElementById('drawer').classList.add('open');
-  document.getElementById('scrim').classList.add('open');
-  loadPerformance();
-}
-function closeDrawer() {
-  document.getElementById('drawer').classList.remove('open');
-  document.getElementById('scrim').classList.remove('open');
-}
-addEventListener('keydown', e => { if (e.key === 'Escape') closeDrawer(); });
-
 function showTab(name) {
-  ['performance','documents','settings','security','about'].forEach(t => {
-    document.getElementById('sec-' + t).classList.toggle('on', t === name);
-    document.getElementById('tab-' + t).setAttribute('aria-selected', String(t === name));
+  ['documents','settings','security','about'].forEach(t => {
+    const sec = document.getElementById('sec-' + t);
+    const tab = document.getElementById('tab-' + t);
+    if (sec) sec.classList.toggle('on', t === name);
+    if (tab) tab.setAttribute('aria-selected', String(t === name));
   });
   if (name === 'about') renderAbout();
   if (name === 'settings') loadSettings();
@@ -1458,7 +1561,8 @@ function renderPerformance() {
                  '90d':'the last 90 days', ytd:'this year', all:'all time'}[P.period];
 
   const nAcc = S.accounts.length || Object.keys(d.accounts || {}).length;
-  document.getElementById('who-sub').textContent =
+  const sub = document.getElementById('who-sub');   // lived in the old drawer
+  if (sub) sub.textContent =
     `${nAcc} account${nAcc === 1 ? '' : 's'} · ${(d.periods.all || {}).trades || 0} closed trades on record`;
   document.getElementById('print-sub').textContent =
     `${label[0].toUpperCase() + label.slice(1)} · generated ${new Date().toLocaleString()}` +
@@ -1661,6 +1765,100 @@ async function saveSettings() {
 
 const exportCsv  = () => { location.href = `/export/trades.csv?period=${P.period}${acctQ()}`; };
 const exportJson = () => { location.href = `/export/performance.json?x=1${acctQ()}`; };
+
+// ── the money, first thing on the page ─────────────────────────────────────
+// Deliberately plain: a balance, what it is worth right now, and what today
+// has done to it. The same three numbers a banking app opens with.
+function renderMoney(accounts) {
+  const host = document.getElementById('money');
+  if (!host) return;
+  if (!accounts || !accounts.length) {
+    host.innerHTML = `<div class="mcard empty-money">
+      <span class="muted">No clone account configured yet.</span>
+      <a class="btn-sm" href="#accounts">Add one</a></div>`;
+    return;
+  }
+  host.innerHTML = accounts.map(a => {
+    const cur   = esc(a.currency || '');
+    const eq    = a.equity  != null ? n(a.equity)  : null;
+    const bal   = a.balance != null ? n(a.balance) : null;
+    const pnl   = a.daily_pnl_pct;
+    const open  = (a.equity != null && a.balance != null) ? a.equity - a.balance : null;
+    const cls   = pnl == null ? '' : (pnl > 0 ? 'pos' : pnl < 0 ? 'neg' : '');
+    const sign  = (v) => (v > 0 ? '+' : '');
+    return `<div class="mcard">
+      <div class="mtop">
+        <span class="mname">${esc(a.id)}</span>
+        ${a.live ? '<span class="chip live">real money</span>'
+                 : '<span class="chip">demo</span>'}
+      </div>
+      <div class="mbig">${eq != null ? eq : '-'}<span class="mcur">${cur}</span></div>
+      <div class="mrow">
+        <span class="mlabel">Today</span>
+        <span class="mval ${cls}">${pnl == null ? '-' : sign(pnl) + pnl.toFixed(2) + '%'}</span>
+      </div>
+      <div class="mrow">
+        <span class="mlabel">Balance</span>
+        <span class="mval">${bal != null ? bal : '-'}</span>
+      </div>
+      <div class="mrow">
+        <span class="mlabel">Open P&L</span>
+        <span class="mval ${open == null ? '' : open > 0 ? 'pos' : open < 0 ? 'neg' : ''}">
+          ${open == null ? '-' : sign(open) + n(open)}</span>
+      </div>
+    </div>`;
+  }).join('');
+}
+
+// ── pages ──────────────────────────────────────────────────────────────────
+// The drawer's panes become real pages: the markup and every function that
+// addresses it by id stay exactly as they were, the DOM just moves.
+function buildPages() {
+  const host = document.getElementById('perf-host');
+  host.appendChild(document.getElementById('sec-performance'));
+
+  const set = document.getElementById('page-settings');
+  const tabs = document.querySelector('.dtabs');
+  if (tabs) {
+    tabs.classList.add('subtabs');
+    document.getElementById('tab-performance').remove();   // its own page now
+    set.appendChild(tabs);
+  }
+  ['sec-settings', 'sec-security', 'sec-documents', 'sec-about']
+    .forEach(id => { const el = document.getElementById(id); if (el) set.appendChild(el); });
+  showTab('settings');
+
+  const drawer = document.getElementById('drawer');
+  if (drawer) drawer.remove();
+  const scrim = document.getElementById('scrim');
+  if (scrim) scrim.remove();
+}
+
+const PAGES = ['home', 'accounts', 'performance', 'activity', 'settings'];
+
+function showPage(name) {
+  if (!PAGES.includes(name)) name = 'home';
+  PAGES.forEach(p => {
+    document.getElementById('page-' + p).classList.toggle('on', p === name);
+    const link = document.querySelector(`.rl[data-page="${p}"]`);
+    if (link) link.classList.toggle('on', p === name);
+  });
+  document.title = name === 'home' ? 'Trade Replicator'
+                                   : name[0].toUpperCase() + name.slice(1) + ' · Trade Replicator';
+  scrollTo(0, 0);
+  if (name === 'performance') { loadChart(); loadPerformance(); }
+  if (name === 'settings')    loadSettings();
+  if (name === 'activity')    loadActivity();
+}
+
+addEventListener('hashchange', () => showPage(location.hash.slice(1)));
+
+// Profile button goes to Settings now that the drawer is gone.
+function openDrawer()  { location.hash = '#settings'; }
+function closeDrawer() {}
+
+buildPages();
+showPage(location.hash.slice(1) || 'home');
 
 loadConfig().then(() => { refresh(); });
 loadActivity(); loadNews();
